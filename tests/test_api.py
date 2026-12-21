@@ -1,0 +1,431 @@
+"""Automated API tests for WaveTube (no network access required)."""
+from __future__ import annotations
+
+import importlib
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+
+@pytest.fixture()
+def client(tmp_path, monkeypatch):
+    monkeypatch.setenv("WAVETUBE_DB", str(tmp_path / "test.db"))
+    from app import main
+
+    importlib.reload(main)
+    main.db = main.db_module.Database(tmp_path / "test.db")
+    with TestClient(main.app) as c:
+        c.app_module = main  # type: ignore[attr-defined]
+        yield c
+
+
+def track(n: int) -> dict:
+    return {
+        "video_id": f"vid{n:08d}",
+        "title": f"Song {n}",
+        "artist": f"Artist {n}",
+        "duration": 60 * n,
+        "thumbnail": f"https://i.ytimg.com/vi/vid{n:08d}/hqdefault.jpg",
+    }
+
+
+# ---------------------------------------------------------------- basic
+def test_health(client):
+    r = client.get("/api/health")
+    assert r.status_code == 200
+    assert r.json()["status"] == "ok"
+
+
+def test_index_serves_ui(client):
+    r = client.get("/")
+    assert r.status_code == 200
+    assert "WaveTube" in r.text
+    assert client.get("/static/app.js").status_code == 200
+    assert client.get("/static/styles.css").status_code == 200
+
+
+# ---------------------------------------------------------------- search
+def test_search_empty_query_rejected(client):
+    assert client.get("/api/search", params={"q": ""}).status_code == 400
+    assert client.get("/api/search", params={"q": "    "}).status_code == 400
+    assert client.get("/api/search").status_code == 400
+
+
+def test_search_mocked(client, monkeypatch):
+    async def fake_search(query, limit=15):
+        assert query == "lofi hip hop"
+        return [track(i) | {"duration_text": "1:00", "webpage_url": "https://youtu.be/x"} for i in range(1, limit + 1)]
+
+    monkeypatch.setattr(client.app_module.youtube, "search", fake_search)
+    r = client.get("/api/search", params={"q": "  lofi   hip hop ", "limit": 3})
+    assert r.status_code == 200
+    data = r.json()
+    assert data["query"] == "lofi hip hop"
+    assert data["count"] == 3
+    assert data["results"][0]["video_id"] == "vid00000001"
+
+
+def test_search_failure_returns_502(client, monkeypatch):
+    from app.services.youtube import YouTubeError
+
+    async def boom(query, limit=15):
+        raise YouTubeError("network down")
+
+    monkeypatch.setattr(client.app_module.youtube, "search", boom)
+    r = client.get("/api/search", params={"q": "anything"})
+    assert r.status_code == 502
+    assert "network down" in r.json()["detail"]
+
+
+# ---------------------------------------------------------------- playlists
+def test_playlist_crud(client):
+    assert client.get("/api/playlists").json() == []
+
+    r = client.post("/api/playlists", json={"name": "  Road   Trip "})
+    assert r.status_code == 201
+    pl = r.json()
+    assert pl["name"] == "Road Trip"
+    assert pl["track_count"] == 0
+    pid = pl["id"]
+
+    assert client.post("/api/playlists", json={"name": "   "}).status_code == 422
+
+    r = client.patch(f"/api/playlists/{pid}", json={"name": "Night Drive"})
+    assert r.status_code == 200 and r.json()["name"] == "Night Drive"
+
+    assert client.get(f"/api/playlists/{pid}").json()["name"] == "Night Drive"
+    assert len(client.get("/api/playlists").json()) == 1
+
+    assert client.delete(f"/api/playlists/{pid}").status_code == 200
+    assert client.get(f"/api/playlists/{pid}").status_code == 404
+    assert client.delete(f"/api/playlists/{pid}").status_code == 404
+    assert client.get("/api/playlists/999").status_code == 404
+
+
+def test_playlist_tracks_add_remove_reorder_clear(client):
+    pid = client.post("/api/playlists", json={"name": "Mix"}).json()["id"]
+    row_ids = []
+    for n in range(1, 5):
+        r = client.post(f"/api/playlists/{pid}/tracks", json=track(n))
+        assert r.status_code == 201
+        row_ids.append(r.json()["id"])
+
+    tracks = client.get(f"/api/playlists/{pid}/tracks").json()
+    assert [t["title"] for t in tracks] == ["Song 1", "Song 2", "Song 3", "Song 4"]
+    assert [t["position"] for t in tracks] == [0, 1, 2, 3]
+
+    summary = client.get("/api/playlists").json()[0]
+    assert summary["track_count"] == 4
+    assert summary["cover"] == track(1)["thumbnail"]
+    assert len(summary["covers"]) == 4
+
+    # reorder: reverse
+    r = client.put(f"/api/playlists/{pid}/reorder", json={"track_ids": list(reversed(row_ids))})
+    assert r.status_code == 200
+    assert [t["title"] for t in r.json()] == ["Song 4", "Song 3", "Song 2", "Song 1"]
+
+    # reorder with unknown id -> 400
+    assert client.put(f"/api/playlists/{pid}/reorder", json={"track_ids": [9999]}).status_code == 400
+
+    # remove one track
+    r = client.delete(f"/api/playlists/{pid}/tracks/{row_ids[2]}")  # Song 3 (third inserted row)
+    assert r.status_code == 200
+    tracks = client.get(f"/api/playlists/{pid}/tracks").json()
+    assert [t["title"] for t in tracks] == ["Song 4", "Song 2", "Song 1"]
+    assert [t["position"] for t in tracks] == [0, 1, 2]
+    assert client.delete(f"/api/playlists/{pid}/tracks/{row_ids[2]}").status_code == 404
+
+    # clear playlist (keeps the playlist)
+    r = client.delete(f"/api/playlists/{pid}/tracks")
+    assert r.status_code == 200
+    assert client.get(f"/api/playlists/{pid}/tracks").json() == []
+    assert client.get(f"/api/playlists/{pid}").json()["track_count"] == 0
+
+    # undo clear -> restore
+    r = client.post(f"/api/playlists/{pid}/tracks/restore", json=[track(4), track(2), track(1)])
+    assert r.status_code == 200
+    assert [t["title"] for t in r.json()] == ["Song 4", "Song 2", "Song 1"]
+
+    assert client.delete("/api/playlists/999/tracks").status_code == 404
+    assert client.post("/api/playlists/999/tracks", json=track(1)).status_code == 404
+
+
+# ---------------------------------------------------------------- likes
+def test_likes(client):
+    assert client.get("/api/likes").json() == []
+    vid = track(1)["video_id"]
+    r = client.post(f"/api/likes/{vid}", json=track(1))
+    assert r.status_code == 200 and r.json()["liked"] is True
+    client.post(f"/api/likes/{vid}", json=track(1))  # idempotent
+    likes = client.get("/api/likes").json()
+    assert len(likes) == 1 and likes[0]["title"] == "Song 1"
+    assert client.get(f"/api/likes/{vid}").json()["liked"] is True
+
+    r = client.post(f"/api/likes/{vid}/toggle", json=track(1))
+    assert r.json()["liked"] is False
+
+    client.post(f"/api/likes/{vid}", json=track(1))
+    r = client.delete(f"/api/likes/{vid}")
+    assert r.status_code == 200 and r.json()["liked"] is False
+    assert client.get("/api/likes").json() == []
+
+
+# ---------------------------------------------------------------- history
+def test_history(client):
+    assert client.get("/api/history").json() == []
+    for n in (1, 2, 3):
+        assert client.post("/api/history", json=track(n)).status_code == 201
+    client.post("/api/history", json=track(1))  # replay moves to top, no duplicate
+    hist = client.get("/api/history").json()
+    assert [h["title"] for h in hist] == ["Song 1", "Song 3", "Song 2"]
+    assert len(client.get("/api/history", params={"limit": 2}).json()) == 2
+    assert client.delete("/api/history").status_code == 200
+    assert client.get("/api/history").json() == []
+
+
+# ---------------------------------------------------------------- streaming
+AUDIO = bytes(range(256)) * 1024  # 256 KiB of deterministic bytes
+
+
+class FakeUpstream:
+    """Stands in for YouTube's googlevideo server; honours Range requests."""
+
+    def __init__(self, statuses=None):
+        self.statuses = list(statuses or [])
+        self.requests: list[dict] = []
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(dict(request.headers))
+        if self.statuses:
+            status = self.statuses.pop(0)
+            if status >= 400:
+                return httpx.Response(status, content=b"denied")
+        rng = request.headers.get("range")
+        if not rng and "range" in request.url.params:
+            rng = "bytes=" + request.url.params["range"]
+        if rng:
+            spec = rng.split("=")[1]
+            start_s, _, end_s = spec.partition("-")
+            start = int(start_s)
+            end = int(end_s) if end_s else len(AUDIO) - 1
+            if start >= len(AUDIO):
+                return httpx.Response(416, headers={"Content-Range": f"bytes */{len(AUDIO)}"})
+            end = min(end, len(AUDIO) - 1)
+            body = AUDIO[start : end + 1]
+            return httpx.Response(
+                206,
+                content=body,
+                headers={
+                    "Content-Type": "audio/mp4",
+                    "Content-Range": f"bytes {start}-{end}/{len(AUDIO)}",
+                    "Accept-Ranges": "bytes",
+                },
+            )
+        return httpx.Response(200, content=AUDIO, headers={"Content-Type": "audio/mp4", "Accept-Ranges": "bytes"})
+
+
+@pytest.fixture()
+def fake_youtube(client, monkeypatch):
+    from app.services import youtube
+
+    youtube._stream_cache.clear()
+    calls = {"resolve": 0, "force": 0}
+
+    async def fake_resolve(video_id, force_refresh=False, skip_clients=None):
+        calls["resolve"] += 1
+        if force_refresh:
+            calls["force"] += 1
+        return youtube.StreamInfo(
+            video_id=video_id,
+            candidates=[youtube.StreamCandidate(
+                url=f"https://media.example/{video_id}?clen={len(AUDIO)}",
+                headers={"User-Agent": "test"}, content_type="audio/mp4", ext="m4a",
+                format_id="140", protocol="https", client="default")],
+        )
+
+    monkeypatch.setattr(youtube, "resolve_stream", fake_resolve)
+    upstream = FakeUpstream()
+    client.app_module.app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream.handler))
+    return upstream, calls
+
+
+def test_stream_full_200(client, fake_youtube):
+    r = client.get("/api/stream/abcdefghijk")
+    assert r.status_code == 200
+    assert r.content == AUDIO
+    assert r.headers["content-type"].startswith("audio/")
+    assert r.headers["accept-ranges"] == "bytes"
+
+
+def test_stream_range_206(client, fake_youtube):
+    upstream, _ = fake_youtube
+    r = client.get("/api/stream/abcdefghijk", headers={"Range": "bytes=0-65535"})
+    assert r.status_code == 206
+    assert r.headers["content-range"] == f"bytes 0-65535/{len(AUDIO)}"
+    assert r.headers["content-length"] == "65536"
+    assert r.headers["accept-ranges"] == "bytes"
+    assert r.content == AUDIO[:65536]
+    assert upstream.requests[0]["range"] == "bytes=0-65535"
+
+    r = client.get("/api/stream/abcdefghijk", headers={"Range": "bytes=1000-"})
+    assert r.status_code == 206
+    assert r.content == AUDIO[1000:]
+
+
+def test_stream_range_not_satisfiable(client, fake_youtube):
+    r = client.get("/api/stream/abcdefghijk", headers={"Range": f"bytes={len(AUDIO) + 10}-"})
+    assert r.status_code == 416
+
+
+def test_stream_retries_after_403(client, fake_youtube):
+    """A single 403 on the Range-header request falls back to the &range= query form."""
+    upstream, calls = fake_youtube
+    upstream.statuses = [403]
+    r = client.get("/api/stream/abcdefghijk", headers={"Range": "bytes=0-99"})
+    assert r.status_code == 206
+    assert r.content == AUDIO[:100]
+    assert r.headers["content-range"] == f"bytes 0-99/{len(AUDIO)}"
+    assert len(upstream.requests) == 2
+
+
+def test_stream_persistent_403_returns_502(client, fake_youtube):
+    upstream, _ = fake_youtube
+    upstream.statuses = [403] * 50
+    r = client.get("/api/stream/abcdefghijk")
+    assert r.status_code == 502
+    assert "403" in r.json()["detail"]
+
+
+def test_stream_invalid_video_id(client):
+    assert client.get("/api/stream/bad$id!").status_code == 400
+
+
+def test_stream_resolve_failure_returns_502(client, monkeypatch):
+    from app.services import youtube
+
+    async def boom(video_id, force_refresh=False):
+        raise youtube.YouTubeError("Video unavailable")
+
+    monkeypatch.setattr(youtube, "resolve_stream", boom)
+    r = client.get("/api/stream/abcdefghijk")
+    assert r.status_code == 502
+    assert "Video unavailable" in r.json()["detail"]
+
+
+def test_stream_cache_ttl():
+    import time
+
+    from app.services import youtube
+
+    info = youtube.StreamInfo(video_id="abcdefghijk", resolved_at=time.time())
+    assert youtube._is_fresh(info)
+    info.resolved_at = time.time() - youtube.STREAM_TTL_SECONDS - 1
+    assert not youtube._is_fresh(info)
+
+
+# ---------------------------------------------------------------- format selection / fallbacks
+def _fmt(fid, ext, proto="https", acodec="mp4a.40.2", vcodec="none", abr=100, url=None):
+    return {"format_id": fid, "ext": ext, "protocol": proto, "acodec": acodec, "vcodec": vcodec,
+            "abr": abr, "url": url or f"https://rr.googlevideo.com/videoplayback?itag={fid}&clen=1000"}
+
+
+def test_candidates_exclude_hls_and_dash_manifests():
+    from app.services import youtube
+
+    info = {"formats": [
+        _fmt("233", "mp4", proto="m3u8", url="https://manifest.googlevideo.com/api/manifest/hls/x.m3u8"),
+        _fmt("234", "mp4", proto="m3u8_native"),
+        _fmt("140-dash", "m4a", proto="http_dash_segments"),
+        _fmt("137", "mp4", acodec="none", vcodec="avc1"),  # video only
+        _fmt("251", "webm", acodec="opus", abr=140),
+        _fmt("140", "m4a", abr=129),
+        _fmt("18", "mp4", vcodec="avc1.42001E", abr=96),
+    ]}
+    cands = youtube.pick_candidates(info, "default")
+    ids = [c.format_id for c in cands]
+    assert ids == ["251", "140", "18"]
+    assert all(c.protocol == "https" for c in cands)
+    assert cands[-1].audio_only is False
+
+
+def test_candidate_preference_order():
+    from app.services import youtube
+
+    info = {"formats": [_fmt("139", "m4a", abr=49), _fmt("249", "webm", acodec="opus", abr=53),
+                        _fmt("140", "m4a", abr=129), _fmt("250", "webm", acodec="opus", abr=70),
+                        _fmt("251", "webm", acodec="opus", abr=140)]}
+    assert [c.format_id for c in youtube.pick_candidates(info, "default")] == ["251", "140", "250", "249", "139"]
+
+
+def test_content_type_matches_container():
+    from app.services import youtube
+
+    assert youtube._content_type({"ext": "webm", "acodec": "opus", "vcodec": "none"}) == "audio/webm"
+    assert youtube._content_type({"ext": "m4a", "acodec": "mp4a.40.2", "vcodec": "none"}) == "audio/mp4"
+    assert youtube._content_type({"ext": "mp4", "acodec": "mp4a.40.2", "vcodec": "avc1"}) == "video/mp4"
+    assert youtube._content_type({"ext": "weird", "acodec": "opus"}) == "audio/webm"
+
+
+def test_clean_error_strips_ansi():
+    from app.services.youtube import clean_error
+
+    msg = clean_error("[0;31mERROR:[0m [youtube] P5vvOZRO9JU: The page needs to be reloaded.")
+    assert msg == "The page needs to be reloaded."
+    assert "" not in msg
+
+
+def test_client_fallback_on_reload_error(monkeypatch):
+    from app.services import youtube
+
+    tried = []
+
+    def fake_extract(video_id, client):
+        tried.append(client)
+        if client is None:
+            raise Exception("[0;31mERROR:[0m [youtube] x: The page needs to be reloaded.")
+        return {"formats": [_fmt("251", "webm", acodec="opus")], "title": "t", "duration": 10}
+
+    monkeypatch.setattr(youtube, "_extract_sync", fake_extract)
+    monkeypatch.setattr(youtube, "_preferred_client", None)
+    info = youtube._resolve_sync("abcdefghijk")
+    assert tried[0] is None and tried[1] == "android_vr"
+    assert info.client == "android_vr"
+    assert info.candidates[0].content_type == "audio/webm"
+
+
+class CandidateUpstream(FakeUpstream):
+    """First candidate URL always 403, second serves audio."""
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        if "itag=251" in str(request.url):
+            self.requests.append(dict(request.headers))
+            return httpx.Response(403, content=b"denied")
+        return super().handler(request)
+
+
+def test_stream_falls_back_to_next_candidate_format(client, monkeypatch):
+    from app.services import youtube
+
+    youtube._stream_cache.clear()
+
+    async def fake_resolve(video_id, force_refresh=False, skip_clients=None):
+        mk = lambda itag, ext, ct: youtube.StreamCandidate(
+            url=f"https://media.example/{video_id}?itag={itag}&clen={len(AUDIO)}", headers={}, content_type=ct,
+            ext=ext, format_id=itag, protocol="https", client="default")
+        return youtube.StreamInfo(video_id=video_id, candidates=[mk("251", "webm", "audio/webm"), mk("140", "m4a", "audio/mp4")])
+
+    monkeypatch.setattr(youtube, "resolve_stream", fake_resolve)
+    up = CandidateUpstream()
+    client.app_module.app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(up.handler))
+    r = client.get("/api/stream/abcdefghijk", headers={"Range": "bytes=0-65535"})
+    assert r.status_code == 206
+    assert r.headers["content-type"] == "audio/mp4"
+    assert r.content == AUDIO[:65536]
+
+
+def test_frontend_play_button_retries_failed_audio(client):
+    js = client.get("/static/app.js").text
+    assert "function needsReload()" in js
+    assert "audio.error" in js
+    assert "stripAnsi" in js

@@ -1,0 +1,404 @@
+"""YouTube search and on-the-fly audio stream resolution powered by yt-dlp.
+
+Nothing is ever downloaded to disk: yt-dlp is only used to *look up* metadata and the
+direct audio URL. The audio bytes are proxied to the browser by the streaming endpoint.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+import yt_dlp
+
+from app.db import format_duration
+
+log = logging.getLogger("wavetube.youtube")
+
+VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,20}$")
+STREAM_TTL_SECONDS = 20 * 60  # resolved URLs are cached for 20 minutes
+SEARCH_TTL_SECONDS = 5 * 60
+
+DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+)
+
+
+def clean_error(exc: object) -> str:
+    """Turn a yt-dlp error into a short, readable message."""
+    msg = ANSI_RE.sub("", str(exc))
+    if "ERROR:" in msg:
+        msg = msg.split("ERROR:", 1)[1]
+    msg = msg.strip()
+    if msg.startswith("[youtube]"):
+        parts = msg.split(":", 1)
+        msg = parts[1].strip() if len(parts) > 1 else msg
+    return msg or "Unknown YouTube error"
+
+
+class YouTubeError(Exception):
+    """Raised when yt-dlp cannot search or resolve a video."""
+
+
+def is_valid_video_id(video_id: str) -> bool:
+    return bool(VIDEO_ID_RE.match(video_id or ""))
+
+
+def _thumbnail(video_id: str, thumbs: Any = None) -> str:
+    # i.ytimg hqdefault always exists; search results sometimes return odd/low-res URLs.
+    if video_id:
+        return f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+    if isinstance(thumbs, list) and thumbs:
+        return thumbs[-1].get("url", "")
+    return ""
+
+
+class _QuietLogger:
+    def debug(self, msg):  # noqa: D401
+        pass
+
+    info = warning = debug
+
+    def error(self, msg):
+        log.debug("yt-dlp: %s", msg)
+
+
+# --------------------------------------------------------------------------- search
+@dataclass
+class _SearchCacheEntry:
+    expires: float
+    results: list[dict[str, Any]]
+
+
+_search_cache: dict[tuple[str, int], _SearchCacheEntry] = {}
+_search_lock = threading.Lock()
+
+
+def _search_sync(query: str, limit: int) -> list[dict[str, Any]]:
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "no_color": True,
+        "skip_download": True,
+        "extract_flat": True,
+        "noplaylist": True,
+        "logger": _QuietLogger(),
+        "socket_timeout": 15,
+    }
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
+    except Exception as exc:  # yt-dlp raises many error types
+        raise YouTubeError(f"YouTube search failed: {clean_error(exc)}") from exc
+
+    results: list[dict[str, Any]] = []
+    for entry in (info or {}).get("entries") or []:
+        if not entry:
+            continue
+        vid = entry.get("id")
+        if not vid or entry.get("ie_key") not in (None, "Youtube"):
+            continue
+        duration = entry.get("duration")
+        duration = int(duration) if isinstance(duration, (int, float)) else None
+        results.append(
+            {
+                "video_id": vid,
+                "title": entry.get("title") or "Untitled",
+                "artist": entry.get("channel") or entry.get("uploader") or "Unknown artist",
+                "duration": duration,
+                "duration_text": format_duration(duration) or entry.get("duration_string"),
+                "thumbnail": _thumbnail(vid, entry.get("thumbnails")),
+                "webpage_url": f"https://www.youtube.com/watch?v={vid}",
+            }
+        )
+    return results
+
+
+async def search(query: str, limit: int = 15) -> list[dict[str, Any]]:
+    key = (query.strip().lower(), limit)
+    now = time.time()
+    with _search_lock:
+        hit = _search_cache.get(key)
+        if hit and hit.expires > now:
+            return hit.results
+    results = await asyncio.to_thread(_search_sync, query.strip(), limit)
+    with _search_lock:
+        _search_cache[key] = _SearchCacheEntry(now + SEARCH_TTL_SECONDS, results)
+        if len(_search_cache) > 200:
+            for k in [k for k, v in _search_cache.items() if v.expires <= now]:
+                _search_cache.pop(k, None)
+    return results
+
+
+
+# ------------------------------------------------------------------ stream resolving
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+# Player clients tried in order when extraction fails (e.g. "The page needs to be reloaded").
+# None = yt-dlp's default selection (visionos when no JS runtime such as Deno is installed).
+CLIENT_CHAIN: tuple[Optional[str], ...] = (None, "android_vr", "tv_samsung", "ios", "web_safari", "tv")
+_preferred_client: Optional[str] = None  # remembered across tracks for speed
+
+# Preference order for direct (progressive HTTPS) audio formats.
+FORMAT_PREFERENCE = {"251": 0, "140": 1, "250": 2, "249": 3, "139": 4, "bestaudio": 5}
+DIRECT_PROTOCOLS = {"https", "http"}
+
+
+@dataclass
+class StreamCandidate:
+    url: str
+    headers: dict[str, str]
+    content_type: str
+    ext: Optional[str]
+    format_id: str
+    protocol: str
+    client: str
+    audio_only: bool = True
+    failed: bool = False
+
+    @property
+    def label(self) -> str:
+        return f"itag {self.format_id} {self.ext}/{self.protocol} via {self.client}"
+
+
+@dataclass
+class StreamInfo:
+    video_id: str
+    candidates: list[StreamCandidate] = field(default_factory=list)
+    title: Optional[str] = None
+    duration: Optional[int] = None
+    resolved_at: float = field(default_factory=time.time)
+    client: str = "default"
+    last_good: Optional[StreamCandidate] = None
+
+    # Backwards-compatible accessors for the primary candidate.
+    @property
+    def primary(self) -> StreamCandidate:
+        for c in self.candidates:
+            if not c.failed:
+                return c
+        return self.candidates[0]
+
+    @property
+    def url(self) -> str:
+        return self.primary.url
+
+    @property
+    def headers(self) -> dict[str, str]:
+        return self.primary.headers
+
+    @property
+    def content_type(self) -> str:
+        return self.primary.content_type
+
+    @property
+    def ext(self) -> Optional[str]:
+        return self.primary.ext
+
+
+_stream_cache: dict[str, StreamInfo] = {}
+_stream_locks: dict[str, asyncio.Lock] = {}
+_resolve_semaphore = asyncio.Semaphore(4)
+
+
+def _is_direct(fmt: dict[str, Any]) -> bool:
+    proto = (fmt.get("protocol") or "https").lower()
+    url = fmt.get("url") or ""
+    if proto not in DIRECT_PROTOCOLS:
+        return False  # m3u8 / m3u8_native (HLS), http_dash_segments (DASH manifests), etc.
+    if ".m3u8" in url or "manifest" in url:
+        return False
+    return url.startswith("http")
+
+
+def _content_type(fmt: dict[str, Any]) -> str:
+    ext = (fmt.get("ext") or "").lower()
+    acodec = (fmt.get("acodec") or "").lower()
+    if ext == "webm":
+        return "audio/webm"
+    if ext in ("m4a", "mp4"):
+        return "audio/mp4" if fmt.get("vcodec") in (None, "none") else "video/mp4"
+    if ext == "mp3":
+        return "audio/mpeg"
+    if ext in ("ogg", "opus"):
+        return "audio/ogg"
+    if "opus" in acodec or "vorbis" in acodec:
+        return "audio/webm"
+    return "audio/mp4"
+
+
+def _clean_headers(fmt: dict[str, Any], info: dict[str, Any]) -> dict[str, str]:
+    headers = dict(fmt.get("http_headers") or info.get("http_headers") or {})
+    headers.setdefault("User-Agent", DEFAULT_UA)
+    return {k: v for k, v in headers.items() if k.lower() not in ("range", "accept-encoding")}
+
+
+def _rank(fmt: dict[str, Any]) -> tuple:
+    fid = str(fmt.get("format_id") or "")
+    audio_only = fmt.get("vcodec") in (None, "none")
+    ext = (fmt.get("ext") or "").lower()
+    return (
+        0 if audio_only else 1,  # audio-only first; muxed progressive (e.g. itag 18) as last resort
+        FORMAT_PREFERENCE.get(fid, 6),
+        0 if ext == "webm" else 1,
+        -(fmt.get("abr") or fmt.get("tbr") or 0),
+    )
+
+
+def pick_candidates(info: dict[str, Any], client: str) -> list[StreamCandidate]:
+    """Ordered list of directly streamable formats (no HLS/DASH manifests)."""
+    formats = list(info.get("formats") or [])
+    if not formats and info.get("url"):
+        formats = [info]
+    usable = [
+        f
+        for f in formats
+        if f.get("url") and _is_direct(f) and f.get("acodec") not in (None, "none")
+    ]
+    usable.sort(key=_rank)
+    seen: set[str] = set()
+    out: list[StreamCandidate] = []
+    for f in usable:
+        if f["url"] in seen:
+            continue
+        seen.add(f["url"])
+        out.append(
+            StreamCandidate(
+                url=f["url"],
+                headers=_clean_headers(f, info),
+                content_type=_content_type(f),
+                ext=f.get("ext"),
+                format_id=str(f.get("format_id") or "?"),
+                protocol=(f.get("protocol") or "https"),
+                client=client,
+                audio_only=f.get("vcodec") in (None, "none"),
+            )
+        )
+    return out
+
+
+def _extract_sync(video_id: str, client: Optional[str]) -> dict[str, Any]:
+    opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "no_color": True,
+        "skip_download": True,
+        "noplaylist": True,
+        "logger": _QuietLogger(),
+        "socket_timeout": 15,
+    }
+    if client:
+        opts["extractor_args"] = {"youtube": {"player_client": [client]}}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        # No format selection string: we inspect every returned format ourselves.
+        info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
+    if not info:
+        raise YouTubeError(f"No information returned for {video_id}")
+    if info.get("_type") == "playlist" and info.get("entries"):
+        info = info["entries"][0]
+    return info
+
+
+def _client_order(skip: Optional[set[str]] = None) -> list[Optional[str]]:
+    order = list(CLIENT_CHAIN)
+    if _preferred_client in order:
+        order.remove(_preferred_client)
+        order.insert(0, _preferred_client)
+    if skip:
+        remaining = [c for c in order if (c or "default") not in skip]
+        order = remaining or order
+    return order
+
+
+def _resolve_sync(video_id: str, skip_clients: Optional[set[str]] = None) -> StreamInfo:
+    """Extract with a chain of player clients until one yields direct audio candidates."""
+    global _preferred_client
+    errors: list[str] = []
+    for client in _client_order(skip_clients):
+        name = client or "default"
+        t0 = time.time()
+        try:
+            info = _extract_sync(video_id, client)
+        except Exception as exc:
+            msg = clean_error(exc)
+            errors.append(f"{name}: {msg}")
+            log.info("resolve %s: client %s failed (%s)", video_id, name, msg)
+            continue
+        candidates = pick_candidates(info, name)
+        if not candidates:
+            errors.append(f"{name}: no direct audio stream")
+            log.info("resolve %s: client %s returned no direct (https) audio formats", video_id, name)
+            continue
+        duration = info.get("duration")
+        log.info(
+            "resolve %s: client %s ok in %.1fs, %d candidate(s): %s",
+            video_id, name, time.time() - t0, len(candidates), ", ".join(c.label for c in candidates[:6]),
+        )
+        return StreamInfo(
+            video_id=video_id,
+            candidates=candidates,
+            title=info.get("title"),
+            duration=int(duration) if isinstance(duration, (int, float)) else None,
+            client=name,
+        )
+    msgs = [e.split(": ", 1)[1] if ": " in e else e for e in errors]
+    if msgs and len(set(msgs)) == 1:
+        detail = msgs[0]  # every client failed for the same reason
+    else:
+        detail = "; ".join(dict.fromkeys(errors))
+    detail = detail or "unknown error"
+    raise YouTubeError(f"Could not resolve audio: {detail}")
+
+
+def _is_fresh(info: StreamInfo) -> bool:
+    return (time.time() - info.resolved_at) < STREAM_TTL_SECONDS
+
+
+def _usable(info: StreamInfo) -> bool:
+    return _is_fresh(info) and bool(info.candidates)
+
+
+def note_success(client: str) -> None:
+    """Remember the player client that actually delivered audio, and try it first next time."""
+    global _preferred_client
+    _preferred_client = None if client == "default" else client
+
+
+async def resolve_stream(
+    video_id: str, force_refresh: bool = False, skip_clients: Optional[set[str]] = None
+) -> StreamInfo:
+    """Return a cached StreamInfo or resolve a fresh one (single-flight per video id)."""
+    if not is_valid_video_id(video_id):
+        raise YouTubeError("Invalid video id")
+    cached = _stream_cache.get(video_id)
+    if cached and _usable(cached) and not force_refresh:
+        return cached
+    lock = _stream_locks.setdefault(video_id, asyncio.Lock())
+    async with lock:
+        cached = _stream_cache.get(video_id)
+        if cached and _usable(cached) and not force_refresh:
+            return cached
+        async with _resolve_semaphore:
+            info = await asyncio.to_thread(_resolve_sync, video_id, skip_clients)
+        _stream_cache[video_id] = info
+        return info
+
+
+def invalidate_stream(video_id: str) -> None:
+    _stream_cache.pop(video_id, None)
+
+
+def cached_stream(video_id: str) -> Optional[StreamInfo]:
+    return _stream_cache.get(video_id)
+
+
+def cache_stats() -> dict[str, int]:
+    return {
+        "streams_cached": sum(1 for v in _stream_cache.values() if _is_fresh(v)),
+        "searches_cached": len(_search_cache),
+    }
