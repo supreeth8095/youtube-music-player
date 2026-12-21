@@ -6,8 +6,14 @@ direct audio URL. The audio bytes are proxied to the browser by the streaming en
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
+import hashlib
+import os
+import tempfile
 import logging
 import re
+from pathlib import Path
 import threading
 import time
 from dataclasses import dataclass, field
@@ -68,6 +74,90 @@ class _QuietLogger:
         log.debug("yt-dlp: %s", msg)
 
 
+# ------------------------------------------------------------------ YouTube cookies
+# Optional account cookies help when YouTube challenges datacenter IPs (e.g. "Sign in to confirm
+# you're not a bot"). Sources, in priority order:
+#   1. YT_COOKIES_FILE  - path to a Netscape cookies.txt
+#   2. YT_COOKIES_B64   - the cookies.txt content, base64-encoded
+#   3. /etc/secrets/cookies.txt - Render "Secret Files" default mount
+# yt-dlp writes the cookie jar back when it closes, and secret mounts are read-only, so the
+# cookies are always copied into a private (0600) writable file in the temp directory.
+RENDER_SECRET_COOKIES = Path("/etc/secrets/cookies.txt")
+_cookie_lock = threading.Lock()
+_cookie_state: dict[str, Any] = {"key": None, "path": None}
+
+
+def _read_cookie_source() -> Optional[tuple[str, bytes]]:
+    """Return (source label, cookies bytes) or None. Never logs the content."""
+    file_env = (os.environ.get("YT_COOKIES_FILE") or "").strip()
+    if file_env:
+        src = Path(file_env).expanduser()
+        try:
+            if src.is_file() and src.stat().st_size > 0:
+                return f"file:{src}:{src.stat().st_mtime_ns}", src.read_bytes()
+            log.warning("YT_COOKIES_FILE is set but the file is missing or empty; trying other cookie sources")
+        except OSError as exc:
+            log.warning("YT_COOKIES_FILE could not be read (%s); trying other cookie sources", exc.__class__.__name__)
+
+    b64 = "".join((os.environ.get("YT_COOKIES_B64") or "").split())
+    if b64:
+        try:
+            data = base64.b64decode(b64, validate=True)
+            if data.strip():
+                return "b64", data
+            log.warning("YT_COOKIES_B64 decoded to empty content; ignoring it")
+        except (binascii.Error, ValueError):
+            log.warning("YT_COOKIES_B64 is not valid base64; ignoring it")
+
+    try:
+        if RENDER_SECRET_COOKIES.is_file() and RENDER_SECRET_COOKIES.stat().st_size > 0:
+            return f"secret:{RENDER_SECRET_COOKIES.stat().st_mtime_ns}", RENDER_SECRET_COOKIES.read_bytes()
+    except OSError:
+        pass
+    return None
+
+
+def get_cookies_file() -> Optional[str]:
+    """Path to a writable cookies.txt for yt-dlp, or None when no cookies are configured."""
+    source = _read_cookie_source()
+    with _cookie_lock:
+        if source is None:
+            _cookie_state.update(key=None, path=None)
+            return None
+        label, data = source
+        key = hashlib.sha256(label.encode() + b"\0" + data).hexdigest()
+        cached = _cookie_state.get("path")
+        if _cookie_state.get("key") == key and cached and Path(cached).is_file():
+            return cached
+        target = Path(tempfile.gettempdir()) / f"wavetube-cookies-{os.getpid()}.txt"
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            if not data.startswith(b"# Netscape HTTP Cookie File") and not data.startswith(b"# HTTP Cookie File"):
+                fh.write(b"# Netscape HTTP Cookie File\n")
+            fh.write(data)
+            if not data.endswith(b"\n"):
+                fh.write(b"\n")
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
+        _cookie_state.update(key=key, path=str(target))
+        log.info("YouTube cookies loaded (source: %s)", label.split(":", 1)[0])
+        return str(target)
+
+
+def cookies_configured() -> bool:
+    return get_cookies_file() is not None
+
+
+def _apply_cookies(opts: dict[str, Any]) -> bool:
+    path = get_cookies_file()
+    if path:
+        opts["cookiefile"] = path
+        return True
+    return False
+
+
 # --------------------------------------------------------------------------- search
 @dataclass
 class _SearchCacheEntry:
@@ -90,6 +180,7 @@ def _search_sync(query: str, limit: int) -> list[dict[str, Any]]:
         "logger": _QuietLogger(),
         "socket_timeout": 15,
     }
+    _apply_cookies(opts)
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
@@ -142,6 +233,8 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 # Player clients tried in order when extraction fails (e.g. "The page needs to be reloaded").
 # None = yt-dlp's default selection (visionos when no JS runtime such as Deno is installed).
 CLIENT_CHAIN: tuple[Optional[str], ...] = (None, "android_vr", "tv_samsung", "ios", "web_safari", "tv")
+# yt-dlp skips clients that don't support cookies when logged in; don't waste attempts on them.
+COOKIE_UNSUPPORTED_CLIENTS = {"android_vr", "ios", "android"}
 _preferred_client: Optional[str] = None  # remembered across tracks for speed
 
 # Preference order for direct (progressive HTTPS) audio formats.
@@ -292,6 +385,7 @@ def _extract_sync(video_id: str, client: Optional[str]) -> dict[str, Any]:
         "logger": _QuietLogger(),
         "socket_timeout": 15,
     }
+    cookies = _apply_cookies(opts)
     if client:
         opts["extractor_args"] = {"youtube": {"player_client": [client]}}
     with yt_dlp.YoutubeDL(opts) as ydl:
@@ -315,11 +409,19 @@ def _client_order(skip: Optional[set[str]] = None) -> list[Optional[str]]:
     return order
 
 
+def _client_order_for_request(skip: Optional[set[str]] = None) -> list[Optional[str]]:
+    order = _client_order(skip)
+    if cookies_configured():
+        filtered = [c for c in order if c not in COOKIE_UNSUPPORTED_CLIENTS]
+        order = filtered or [None]
+    return order
+
+
 def _resolve_sync(video_id: str, skip_clients: Optional[set[str]] = None) -> StreamInfo:
     """Extract with a chain of player clients until one yields direct audio candidates."""
     global _preferred_client
     errors: list[str] = []
-    for client in _client_order(skip_clients):
+    for client in _client_order_for_request(skip_clients):
         name = client or "default"
         t0 = time.time()
         try:

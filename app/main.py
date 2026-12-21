@@ -70,7 +70,8 @@ async def _youtube_error_handler(_: Request, exc: youtube.YouTubeError):
 async def health():
     import yt_dlp
 
-    return {"status": "ok", "app": "WaveTube", "yt_dlp_version": yt_dlp.version.__version__, **youtube.cache_stats()}
+    return {"status": "ok", "app": "WaveTube", "yt_dlp_version": yt_dlp.version.__version__,
+            "cookies_configured": youtube.cookies_configured(), **youtube.cache_stats()}
 
 
 # --------------------------------------------------------------------------- search

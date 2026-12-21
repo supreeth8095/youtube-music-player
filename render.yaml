@@ -1,0 +1,20 @@
+# Render Blueprint for WaveTube.
+# In Render: New -> Blueprint, pick the repo containing this file.
+services:
+  - type: web
+    name: wavetube
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      # Optional: YouTube cookies (Netscape cookies.txt) if YouTube bot-checks Render's IP.
+      # Easiest: add a Render Secret File named "cookies.txt" (mounted at /etc/secrets/cookies.txt),
+      # which WaveTube auto-detects. Alternatively set one of:
+      # - key: YT_COOKIES_FILE
+      #   value: /etc/secrets/cookies.txt
+      # - key: YT_COOKIES_B64
+      #   sync: false   # paste base64-encoded cookies.txt when prompted

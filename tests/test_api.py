@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import importlib
+import os
+from pathlib import Path
 
 import httpx
 import pytest
@@ -429,3 +431,103 @@ def test_frontend_play_button_retries_failed_audio(client):
     assert "function needsReload()" in js
     assert "audio.error" in js
     assert "stripAnsi" in js
+
+
+# ---------------------------------------------------------------- Render / cookies
+import base64 as _b64
+import os as _os
+import stat as _stat
+
+COOKIES = b"# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2147483647\tTESTCOOKIE\tabc\n"
+
+
+@pytest.fixture()
+def cookie_env(monkeypatch, tmp_path):
+    from app.services import youtube
+
+    for k in ("YT_COOKIES_FILE", "YT_COOKIES_B64"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(youtube, "RENDER_SECRET_COOKIES", tmp_path / "no-secret" / "cookies.txt")
+    monkeypatch.setattr(youtube, "_cookie_state", {"key": None, "path": None})
+    monkeypatch.setattr(youtube.tempfile, "gettempdir", lambda: str(tmp_path))
+    return youtube
+
+
+def test_cookies_none_by_default(cookie_env):
+    assert cookie_env.get_cookies_file() is None
+    assert cookie_env.cookies_configured() is False
+
+
+def test_cookies_from_file_env(cookie_env, tmp_path):
+    src = tmp_path / "mine.txt"
+    src.write_bytes(COOKIES)
+    os.chmod(src, 0o444)  # read-only, like a mounted secret
+    cookie_env.os.environ["YT_COOKIES_FILE"] = str(src)
+    path = cookie_env.get_cookies_file()
+    assert path and Path(path) != src
+    assert Path(path).read_bytes().endswith(COOKIES)
+    assert _stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    assert os.access(path, os.W_OK)
+    assert cookie_env.cookies_configured() is True
+    os.chmod(src, 0o644)
+
+
+def test_cookies_from_base64(cookie_env):
+    cookie_env.os.environ["YT_COOKIES_B64"] = _b64.b64encode(COOKIES).decode()
+    path = cookie_env.get_cookies_file()
+    assert path and b"TESTCOOKIE" in Path(path).read_bytes()
+    assert cookie_env.get_cookies_file() == path  # decoded once, reused
+
+
+def test_cookies_invalid_base64_ignored(cookie_env):
+    cookie_env.os.environ["YT_COOKIES_B64"] = "not base64!!"
+    assert cookie_env.get_cookies_file() is None
+
+
+def test_cookies_autodetect_render_secret(cookie_env, tmp_path):
+    secret = tmp_path / "etc-secrets" / "cookies.txt"
+    secret.parent.mkdir()
+    secret.write_bytes(COOKIES)
+    cookie_env.RENDER_SECRET_COOKIES = secret
+    assert cookie_env.cookies_configured() is True
+    secret.write_bytes(b"")  # empty file is ignored
+    assert cookie_env.cookies_configured() is False
+
+
+def test_cookiefile_passed_to_ytdlp(cookie_env, monkeypatch):
+    cookie_env.os.environ["YT_COOKIES_B64"] = _b64.b64encode(COOKIES).decode()
+    seen = []
+
+    class FakeYDL:
+        def __init__(self, opts):
+            seen.append(opts)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def extract_info(self, url, download=False):
+            return {"entries": [], "formats": []}
+
+    monkeypatch.setattr(cookie_env.yt_dlp, "YoutubeDL", FakeYDL)
+    cookie_env._search_sync("anything", 3)
+    cookie_env._extract_sync("abcdefghijk", None)
+    assert len(seen) == 2 and all("cookiefile" in o for o in seen)
+
+
+def test_cookie_clients_skip_unsupported(cookie_env, monkeypatch):
+    cookie_env.os.environ["YT_COOKIES_B64"] = _b64.b64encode(COOKIES).decode()
+    monkeypatch.setattr(cookie_env, "_preferred_client", None)
+    order = cookie_env._client_order_for_request()
+    assert "android_vr" not in order and "ios" not in order and None in order
+
+
+def test_health_reports_cookie_status(client, cookie_env):
+    data = client.get("/api/health").json()
+    assert data["cookies_configured"] is False
+    cookie_env.os.environ["YT_COOKIES_B64"] = _b64.b64encode(COOKIES).decode()
+    data = client.get("/api/health").json()
+    assert data["cookies_configured"] is True
+    assert "TESTCOOKIE" not in str(data) and "wavetube-cookies" not in str(data)

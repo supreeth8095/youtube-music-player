@@ -165,3 +165,67 @@ The suite covers health, the UI, search validation and mocked search, playlist C
 - **Optional: install Deno** — recent yt-dlp versions recommend a JavaScript runtime (Deno) for YouTube extraction. WaveTube works without it by falling back across player clients, but installing Deno can make extraction more robust if YouTube changes again.
 - **Reset the library** — stop the app and delete `data/library.db` (it is recreated on the next start).
 - **ffmpeg is not required** — WaveTube never converts or downloads audio; the browser plays YouTube's native audio streams.
+
+## Deploying to Render
+
+WaveTube can run as a Render **Web Service**. The included `render.yaml` is a Render Blueprint with everything preconfigured.
+
+### 1. Put the project on GitHub
+
+Create a GitHub repository and upload the contents of the `youtube-music-player/` folder (including `render.yaml`, `requirements.txt` and `app/`). Upload the files with GitHub’s “Add file → Upload files”, or push them with your own git setup.
+
+### 2. Create the service
+
+**Option A — Blueprint (recommended):** In the Render Dashboard choose **New → Blueprint**, connect the repository and confirm. Render reads `render.yaml` and creates the `wavetube` web service.
+
+**Option B — Manual Web Service:** Choose **New → Web Service**, connect the repository and set:
+
+| Setting | Value |
+|---|---|
+| Language / Runtime | Python 3 |
+| Build Command | `pip install -r requirements.txt` |
+| Start Command | `uvicorn app.main:app --host 0.0.0.0 --port $PORT` |
+| Health Check Path | `/api/health` |
+| Environment variable | `PYTHON_VERSION` = `3.12.8` |
+
+After the deploy finishes, open the `https://wavetube-xxxx.onrender.com` URL Render shows.
+
+### 3. YouTube cookies (only if YouTube blocks the server)
+
+YouTube sometimes challenges requests from cloud/datacenter IPs ("Sign in to confirm you're not a bot"), which makes search or playback fail on Render even though it works locally. Supplying YouTube cookies from a logged-in browser session usually fixes this.
+
+WaveTube looks for cookies in this order:
+
+1. **`YT_COOKIES_FILE`** — environment variable with the path to a Netscape-format `cookies.txt`.
+2. **`YT_COOKIES_B64`** — environment variable containing the `cookies.txt` content encoded as base64.
+3. **`/etc/secrets/cookies.txt`** — Render's default location for **Secret Files**; detected automatically.
+
+**Using a Render Secret File (easiest):**
+
+1. Export YouTube cookies in Netscape format with a browser extension such as "Get cookies.txt LOCALLY" while logged in to YouTube (see the [yt-dlp cookie guide](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies)).
+2. In the Render service open **Environment → Secret Files → Add Secret File**, set the filename to `cookies.txt` and paste the file contents.
+3. Save. Render redeploys and WaveTube picks up `/etc/secrets/cookies.txt` automatically.
+
+**Using `YT_COOKIES_B64`:**
+
+```bash
+# macOS / Linux
+base64 -w 0 cookies.txt      # macOS: base64 -i cookies.txt
+```
+
+```powershell
+# Windows PowerShell
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("cookies.txt"))
+```
+
+Add the result as the environment variable `YT_COOKIES_B64` in Render.
+
+Check `https://<your-app>.onrender.com/api/health`: it reports `"cookies_configured": true` when cookies are loaded (it never reveals cookie contents or file paths).
+
+> **Security:** cookies grant access to the Google account they belong to. Use a **secondary/throwaway Google account**, never your main one, and don't commit `cookies.txt` to GitHub. WaveTube copies the cookies into a private temporary file because yt-dlp needs to write to the cookie file and Render Secret Files are read-only.
+
+### 4. Free-tier notes
+
+- Playlists, liked songs and history are stored in the local SQLite file `data/library.db`. On Render's free tier the filesystem is **ephemeral**: the library resets on every redeploy, restart, or when the service spins down after inactivity. To keep it, attach a **Render Disk** (paid) mounted at e.g. `/var/data` and set `WAVETUBE_DB=/var/data/library.db`.
+- Free services sleep after inactivity, so the first request after a pause can take up to a minute.
+- `run.py` also works on Render: it binds to `0.0.0.0` and disables auto-reload when the `RENDER` environment variable is present, and respects `HOST` and `PORT`.
