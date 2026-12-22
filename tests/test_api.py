@@ -531,3 +531,118 @@ def test_health_reports_cookie_status(client, cookie_env):
     data = client.get("/api/health").json()
     assert data["cookies_configured"] is True
     assert "TESTCOOKIE" not in str(data) and "wavetube-cookies" not in str(data)
+
+
+# ---------------------------------------------------------------- JS runtime (Deno)
+def _fake_exe(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\nexit 0\n")
+    os.chmod(path, 0o755)
+    return path
+
+
+@pytest.fixture()
+def js_env(monkeypatch, tmp_path):
+    from app.services import youtube
+
+    monkeypatch.delenv("YT_JS_RUNTIME_PATH", raising=False)
+    root = tmp_path / "project"
+    home = tmp_path / "home"
+    pathdir = tmp_path / "pathbin"
+    for d in (root, home, pathdir):
+        d.mkdir()
+    monkeypatch.setattr(youtube, "PROJECT_ROOT", root)
+    monkeypatch.setattr(youtube.Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setenv("PATH", str(pathdir))
+    youtube._js_test_dirs = (root, home, pathdir)  # type: ignore[attr-defined]
+    return youtube
+
+
+def test_detect_js_runtime_none(js_env):
+    assert js_env.detect_js_runtime() == (None, None)
+    assert js_env.js_runtime_name() is None
+
+
+def test_detect_js_runtime_priority(js_env, tmp_path):
+    root, home, pathdir = js_env._js_test_dirs
+    node = _fake_exe(pathdir / "node")
+    assert js_env.detect_js_runtime() == ("node", str(node))
+    deno_path = _fake_exe(pathdir / "deno")
+    assert js_env.detect_js_runtime() == ("deno", str(deno_path))
+    home_deno = _fake_exe(home / ".deno" / "bin" / "deno")
+    assert js_env.detect_js_runtime() == ("deno", str(home_deno))
+    proj_deno = _fake_exe(root / ".deno" / "bin" / "deno")
+    assert js_env.detect_js_runtime() == ("deno", str(proj_deno))
+    custom = _fake_exe(tmp_path / "custom" / "deno")
+    js_env.os.environ["YT_JS_RUNTIME_PATH"] = str(custom)
+    assert js_env.detect_js_runtime() == ("deno", str(custom))
+
+
+def test_detect_js_runtime_ignores_bad_env_and_non_executable(js_env, tmp_path):
+    root, home, pathdir = js_env._js_test_dirs
+    js_env.os.environ["YT_JS_RUNTIME_PATH"] = str(tmp_path / "missing" / "deno")
+    not_exec = root / ".deno" / "bin" / "deno"
+    not_exec.parent.mkdir(parents=True)
+    not_exec.write_text("")
+    os.chmod(not_exec, 0o644)
+    assert js_env.detect_js_runtime() == (None, None)
+
+
+def test_js_runtime_options_wired_into_ytdlp(js_env, monkeypatch, tmp_path):
+    root, home, pathdir = js_env._js_test_dirs
+    proj_deno = _fake_exe(root / ".deno" / "bin" / "deno")
+    seen = []
+
+    class FakeYDL:
+        def __init__(self, opts):
+            seen.append(opts)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def extract_info(self, url, download=False):
+            return {"entries": [], "formats": []}
+
+    real_ydl = js_env.yt_dlp.YoutubeDL
+    monkeypatch.setattr(js_env.yt_dlp, "YoutubeDL", FakeYDL)
+    js_env._search_sync("anything", 3)
+    js_env._extract_sync("abcdefghijk", None)
+    assert len(seen) == 2
+    for o in seen:
+        assert o["js_runtimes"] == {"deno": {"path": str(proj_deno)}}
+        assert o["remote_components"] == ["ejs:github"]
+    assert seen[1]["ignore_no_formats_error"] is True
+    assert "format" not in seen[1]
+
+    # Options are accepted by the real yt-dlp option validation.
+    import yt_dlp
+
+    with real_ydl({"quiet": True, **{k: seen[1][k] for k in ("js_runtimes", "remote_components")}}) as ydl:
+        assert "deno" in ydl.params["js_runtimes"]
+
+
+def test_no_js_runtime_leaves_options_unset(js_env, monkeypatch):
+    opts: dict = {}
+    assert js_env._apply_js_runtime(opts) is None
+    assert "js_runtimes" not in opts and "remote_components" not in opts
+
+
+def test_cookie_client_chain_includes_default_and_web(cookie_env, monkeypatch):
+    monkeypatch.setattr(cookie_env, "_preferred_client", None)
+    cookie_env.os.environ["YT_COOKIES_B64"] = _b64.b64encode(COOKIES).decode()
+    order = cookie_env._client_order_for_request()
+    assert order[0] is None and "web" in order and "tv_samsung" in order
+    assert "android_vr" not in order and "ios" not in order
+
+
+def test_health_reports_js_runtime(client, js_env):
+    data = client.get("/api/health").json()
+    assert data["js_runtime"] is None
+    root, home, pathdir = js_env._js_test_dirs
+    proj_deno = _fake_exe(root / ".deno" / "bin" / "deno")
+    data = client.get("/api/health").json()
+    assert data["js_runtime"] == "deno"
+    assert str(proj_deno) not in str(data) and str(root) not in str(data)

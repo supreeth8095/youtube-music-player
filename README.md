@@ -32,7 +32,7 @@ Built with **Python + FastAPI + yt-dlp** on the backend and a **zero-build HTML/
 ## How on-the-fly streaming works
 
 1. When you press play, the browser's `<audio>` element sets its source to `/api/stream/{video_id}`.
-2. The backend uses **yt-dlp** (`download=False`) to extract the list of **direct HTTPS audio stream URLs** for that video. HLS (`m3u8`) and DASH manifest formats are ignored because the browser's `<audio>` element cannot play them directly. Candidates are ordered by preference (Opus/WebM itag 251 → AAC/M4A itag 140 → 250 → 249 → 139, with progressive muxed MP4 as a last resort) and cached in memory for 20 minutes, so seeking or replaying doesn't call yt-dlp again. If YouTube's default player client fails (for example with *"The page needs to be reloaded"*), WaveTube automatically retries extraction with other clients (`android_vr`, `tv_samsung`, `ios`, `web_safari`, `tv`). No cookies, Deno or Node.js are required.
+2. The backend uses **yt-dlp** (`download=False`) to extract the list of **direct HTTPS audio stream URLs** for that video. HLS (`m3u8`) and DASH manifest formats are ignored because the browser's `<audio>` element cannot play them directly. Candidates are ordered by preference (Opus/WebM itag 251 → AAC/M4A itag 140 → 250 → 249 → 139, with progressive muxed MP4 as a last resort) and cached in memory for 20 minutes, so seeking or replaying doesn't call yt-dlp again. If YouTube's default player client fails (for example with *"The page needs to be reloaded"*), WaveTube automatically retries extraction with other clients (`android_vr`, `tv_samsung`, `ios`, `web_safari`, `tv`). No cookies, Deno or Node.js are required for local use.
 3. FastAPI then **proxies** that stream with `httpx`: it forwards the browser's `Range` header to YouTube and streams the response back in 64 KB chunks, preserving `206 Partial Content`, `Content-Range`, `Content-Length` and `Accept-Ranges: bytes`. YouTube sometimes answers individual stream URLs with a temporary **HTTP 403**. When that happens the proxy tries the same format with the `range=` query form, then the next candidate format, retries, and finally re-resolves fresh URLs (also trying other player clients) before giving up. The `Content-Type` sent to the browser always matches the actual container (`audio/webm` or `audio/mp4`).
 4. The browser's **native HTML5 `<audio>` player** plays the chunks as they arrive and requests further byte ranges when you seek.
 
@@ -162,7 +162,7 @@ The suite covers health, the UI, search validation and mocked search, playlist C
 - **No sound** — check the volume slider / mute button in the player bar and your system volume.
 - **A song won't play** — some videos are region-locked, age-restricted, private or live streams. WaveTube shows a toast with the real reason and skips to the next track in the queue. Click **Play** (or the toast's **Retry**) to reload the current track.
 - **Watch the terminal** — the server logs every resolve and stream attempt, e.g. `resolve P5vvOZRO9JU: client default ok ...` and `stream P5vvOZRO9JU: itag 251 webm/https via default (Range header) -> HTTP 206 audio/webm`. If playback fails, these lines show which format/client YouTube refused.
-- **Optional: install Deno** — recent yt-dlp versions recommend a JavaScript runtime (Deno) for YouTube extraction. WaveTube works without it by falling back across player clients, but installing Deno can make extraction more robust if YouTube changes again.
+- **Optional: install Deno** — recent yt-dlp versions use a JavaScript runtime (Deno) to solve YouTube's signature challenges. WaveTube detects Deno automatically (including one installed in `~/.deno/bin` or on `PATH`, or Node on `PATH`) and works without it by falling back across player clients, but it is recommended when you use YouTube cookies. On Render, `render.yaml` installs it for you.
 - **Reset the library** — stop the app and delete `data/library.db` (it is recreated on the next start).
 - **ffmpeg is not required** — WaveTube never converts or downloads audio; the browser plays YouTube's native audio streams.
 
@@ -183,12 +183,14 @@ Create a GitHub repository and upload the contents of the `youtube-music-player/
 | Setting | Value |
 |---|---|
 | Language / Runtime | Python 3 |
-| Build Command | `pip install -r requirements.txt` |
-| Start Command | `uvicorn app.main:app --host 0.0.0.0 --port $PORT` |
+| Build Command | `CI=1 DENO_INSTALL="$PWD/.deno" sh -c 'curl -fsSL https://deno.land/install.sh \| sh -s -- --no-modify-path' && pip install -r requirements.txt` |
+| Start Command | `PATH="$PWD/.deno/bin:$PATH" uvicorn app.main:app --host 0.0.0.0 --port $PORT` |
 | Health Check Path | `/api/health` |
 | Environment variable | `PYTHON_VERSION` = `3.12.8` |
 
-After the deploy finishes, open the `https://wavetube-xxxx.onrender.com` URL Render shows.
+`render.yaml` automatically installs **Deno** into a `.deno/` folder inside the project during the build. yt-dlp needs a JavaScript runtime (Deno) to solve YouTube's signature challenges, which matter especially when YouTube cookies are used: without Deno, logged-in player clients can fail with `Requested format is not available`. The start command puts `.deno/bin` on `PATH`. If you create the service manually (Option B), use the Build and Start commands in the table above so Deno is installed too. Optionally set `YT_JS_RUNTIME_PATH` to the full path of a Deno or Node executable to override auto-detection.
+
+After the deploy finishes, open the `https://wavetube-xxxx.onrender.com` URL Render shows. Then open `https://<your-app>.onrender.com/api/health` and check that it reports `"js_runtime": "deno"`. The Render logs also show a line `JavaScript runtime for yt-dlp: deno` at startup.
 
 ### 3. YouTube cookies (only if YouTube blocks the server)
 
@@ -220,7 +222,7 @@ base64 -w 0 cookies.txt      # macOS: base64 -i cookies.txt
 
 Add the result as the environment variable `YT_COOKIES_B64` in Render.
 
-Check `https://<your-app>.onrender.com/api/health`: it reports `"cookies_configured": true` when cookies are loaded (it never reveals cookie contents or file paths).
+Check `https://<your-app>.onrender.com/api/health`: it should report both `"cookies_configured": true` (when cookies are loaded) and `"js_runtime": "deno"`. It never reveals cookie contents or filesystem paths. If `js_runtime` is `null`, Deno was not installed; check that the build command installed it and redeploy.
 
 > **Security:** cookies grant access to the Google account they belong to. Use a **secondary/throwaway Google account**, never your main one, and don't commit `cookies.txt` to GitHub. WaveTube copies the cookies into a private temporary file because yt-dlp needs to write to the cookie file and Render Secret Files are read-only.
 

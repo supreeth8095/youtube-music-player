@@ -42,6 +42,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         limits=httpx.Limits(max_connections=50, max_keepalive_connections=20),
     )
     log.info("WaveTube ready - library database: %s", db.path)
+    rt_name, _rt_path = youtube.detect_js_runtime()
+    if rt_name:
+        log.info("JavaScript runtime for yt-dlp: %s", rt_name)
+    else:
+        log.warning(
+            "JavaScript runtime for yt-dlp: none found (Deno/Node). Playback without cookies still works "
+            "via fallback clients, but with YouTube cookies some clients need Deno to unlock audio formats."
+        )
+    log.info("YouTube cookies configured: %s", youtube.cookies_configured())
     try:
         yield
     finally:
@@ -71,7 +80,8 @@ async def health():
     import yt_dlp
 
     return {"status": "ok", "app": "WaveTube", "yt_dlp_version": yt_dlp.version.__version__,
-            "cookies_configured": youtube.cookies_configured(), **youtube.cache_stats()}
+            "cookies_configured": youtube.cookies_configured(),
+            "js_runtime": youtube.js_runtime_name(), **youtube.cache_stats()}
 
 
 # --------------------------------------------------------------------------- search

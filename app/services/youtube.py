@@ -10,6 +10,7 @@ import base64
 import binascii
 import hashlib
 import os
+import shutil
 import tempfile
 import logging
 import re
@@ -158,6 +159,69 @@ def _apply_cookies(opts: dict[str, Any]) -> bool:
     return False
 
 
+# ------------------------------------------------------------------ JavaScript runtime
+# With YouTube cookies (logged-in clients such as tv_downgraded / web / tv_samsung) YouTube puts the
+# audio formats behind JavaScript signature / "n" challenges. yt-dlp solves those with a JS runtime
+# (Deno by default) plus the challenge solver scripts shipped in the yt-dlp-ejs package. Render's
+# Python image has no Deno, so render.yaml installs it into <project>/.deno, which persists from the
+# build into the runtime. Search order below.
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+JS_RUNTIME_NAMES = ("deno", "node", "bun", "quickjs")
+
+
+def _runtime_name_from_path(path: str) -> str:
+    stem = Path(path).name.lower()
+    for ext in (".exe", ".cmd", ".bat"):
+        if stem.endswith(ext):
+            stem = stem[: -len(ext)]
+    return stem if stem in JS_RUNTIME_NAMES else "deno"
+
+
+def _is_executable(path: Path) -> bool:
+    try:
+        return path.is_file() and os.access(path, os.X_OK)
+    except OSError:
+        return False
+
+
+def detect_js_runtime() -> tuple[Optional[str], Optional[str]]:
+    """Return (runtime name, executable path) of a usable JS runtime, or (None, None)."""
+    candidates: list[Path] = []
+    env_path = (os.environ.get("YT_JS_RUNTIME_PATH") or "").strip()
+    if env_path:
+        p = Path(env_path).expanduser()
+        if _is_executable(p):
+            return _runtime_name_from_path(str(p)), str(p)
+        log.warning("YT_JS_RUNTIME_PATH is set but is not an executable file; trying other locations")
+    exe_names = ("deno", "deno.exe")
+    for base in (PROJECT_ROOT / ".deno" / "bin", Path.home() / ".deno" / "bin"):
+        candidates.extend(base / n for n in exe_names)
+    for c in candidates:
+        if _is_executable(c):
+            return "deno", str(c)
+    for name in ("deno", "node"):
+        found = shutil.which(name)
+        if found:
+            return name, found
+    return None, None
+
+
+def js_runtime_name() -> Optional[str]:
+    """Runtime name only ("deno", "node", ...), never a filesystem path."""
+    return detect_js_runtime()[0]
+
+
+def _apply_js_runtime(opts: dict[str, Any]) -> Optional[str]:
+    """Enable the detected JS runtime (with explicit path) and EJS solver downloads in yt-dlp opts."""
+    name, path = detect_js_runtime()
+    if not name or not path:
+        return None
+    # yt-dlp expects js_runtimes as {runtime: {"path": ...}} and remote_components as a list.
+    opts["js_runtimes"] = {name: {"path": path}}
+    # Solver scripts are loaded from the installed yt-dlp-ejs package first; allow GitHub as fallback.
+    opts["remote_components"] = ["ejs:github"]
+    return name
+
 # --------------------------------------------------------------------------- search
 @dataclass
 class _SearchCacheEntry:
@@ -181,6 +245,7 @@ def _search_sync(query: str, limit: int) -> list[dict[str, Any]]:
         "socket_timeout": 15,
     }
     _apply_cookies(opts)
+    _apply_js_runtime(opts)
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
@@ -233,6 +298,9 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 # Player clients tried in order when extraction fails (e.g. "The page needs to be reloaded").
 # None = yt-dlp's default selection (visionos when no JS runtime such as Deno is installed).
 CLIENT_CHAIN: tuple[Optional[str], ...] = (None, "android_vr", "tv_samsung", "ios", "web_safari", "tv")
+# With cookies, yt-dlp's default selection is the logged-in clients (tv_downgraded, web). Try the
+# explicit "web" client too, right after default, as an extra authenticated fallback.
+COOKIE_CLIENT_CHAIN: tuple[Optional[str], ...] = (None, "web", "tv_samsung", "web_safari", "tv")
 # yt-dlp skips clients that don't support cookies when logged in; don't waste attempts on them.
 COOKIE_UNSUPPORTED_CLIENTS = {"android_vr", "ios", "android"}
 _preferred_client: Optional[str] = None  # remembered across tracks for speed
@@ -384,8 +452,12 @@ def _extract_sync(video_id: str, client: Optional[str]) -> dict[str, Any]:
         "noplaylist": True,
         "logger": _QuietLogger(),
         "socket_timeout": 15,
+        # Don't let yt-dlp's own default format selection abort extraction with
+        # "Requested format is not available"; we inspect every returned format ourselves.
+        "ignore_no_formats_error": True,
     }
     cookies = _apply_cookies(opts)
+    _apply_js_runtime(opts)
     if client:
         opts["extractor_args"] = {"youtube": {"player_client": [client]}}
     with yt_dlp.YoutubeDL(opts) as ydl:
@@ -399,7 +471,7 @@ def _extract_sync(video_id: str, client: Optional[str]) -> dict[str, Any]:
 
 
 def _client_order(skip: Optional[set[str]] = None) -> list[Optional[str]]:
-    order = list(CLIENT_CHAIN)
+    order = list(COOKIE_CLIENT_CHAIN if cookies_configured() else CLIENT_CHAIN)
     if _preferred_client in order:
         order.remove(_preferred_client)
         order.insert(0, _preferred_client)
@@ -421,7 +493,12 @@ def _resolve_sync(video_id: str, skip_clients: Optional[set[str]] = None) -> Str
     """Extract with a chain of player clients until one yields direct audio candidates."""
     global _preferred_client
     errors: list[str] = []
-    for client in _client_order_for_request(skip_clients):
+    order = _client_order_for_request(skip_clients)
+    log.info(
+        "resolve %s: trying clients %s (cookies=%s, js_runtime=%s)",
+        video_id, ", ".join(c or "default" for c in order), cookies_configured(), js_runtime_name() or "none",
+    )
+    for client in order:
         name = client or "default"
         t0 = time.time()
         try:
