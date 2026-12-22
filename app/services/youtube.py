@@ -11,7 +11,9 @@ import binascii
 import hashlib
 import os
 import shutil
+import sys
 import tempfile
+import sysconfig
 import logging
 import re
 from pathlib import Path
@@ -199,6 +201,24 @@ def detect_js_runtime() -> tuple[Optional[str], Optional[str]]:
     for c in candidates:
         if _is_executable(c):
             return "deno", str(c)
+    # The `deno` pip package puts the binary next to the Python executable (venv bin/Scripts).
+    try:
+        import sysconfig
+        for scripts_dir in {sysconfig.get_path("scripts"), str(Path(sys.executable).parent)}:
+            if scripts_dir:
+                for n in exe_names:
+                    c = Path(scripts_dir) / n
+                    if _is_executable(c):
+                        return "deno", str(c)
+    except Exception:  # pragma: no cover - defensive
+        pass
+    try:
+        from deno import find_deno_bin  # type: ignore
+        c = Path(find_deno_bin())
+        if _is_executable(c):
+            return "deno", str(c)
+    except Exception:
+        pass
     for name in ("deno", "node"):
         found = shutil.which(name)
         if found:

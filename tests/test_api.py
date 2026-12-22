@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib
+import sys
 import os
 from pathlib import Path
 
@@ -554,6 +555,12 @@ def js_env(monkeypatch, tmp_path):
     monkeypatch.setattr(youtube, "PROJECT_ROOT", root)
     monkeypatch.setattr(youtube.Path, "home", classmethod(lambda cls: home))
     monkeypatch.setenv("PATH", str(pathdir))
+    # Hide the Deno binary shipped by the `deno` pip package (lives next to the Python executable).
+    pybin = tmp_path / "pybin"
+    pybin.mkdir()
+    monkeypatch.setattr(youtube.sys, "executable", str(pybin / "python"))
+    monkeypatch.setattr(youtube.sysconfig, "get_path", lambda name, *a, **k: str(pybin))
+    monkeypatch.setitem(sys.modules, "deno", None)
     youtube._js_test_dirs = (root, home, pathdir)  # type: ignore[attr-defined]
     return youtube
 
