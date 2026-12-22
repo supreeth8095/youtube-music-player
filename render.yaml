@@ -1,19 +1,14 @@
-# Render Blueprint for WaveTube.
+# Render Blueprint for WaveTube (Docker).
 # In Render: New -> Blueprint, pick the repo containing this file.
+# Render builds the Dockerfile, which includes Deno (for yt-dlp) and ffmpeg (for the HLS fallback).
 services:
   - type: web
     name: wavetube
-    runtime: python
+    runtime: docker
     plan: free
-    # Install Deno into ./.deno (yt-dlp needs a JS runtime to solve YouTube's signature challenges
-    # when cookies are used), then install Python dependencies. CI=1 and --no-modify-path keep the
-    # Deno installer non-interactive and stop it editing shell profiles.
-    buildCommand: CI=1 DENO_INSTALL="$PWD/.deno" sh -c 'curl -fsSL https://deno.land/install.sh | sh -s -- --no-modify-path' && pip install -r requirements.txt
-    startCommand: PATH="$PWD/.deno/bin:$PATH" uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    dockerfilePath: ./Dockerfile
     healthCheckPath: /api/health
     envVars:
-      - key: PYTHON_VERSION
-        value: "3.12.8"
       # Optional: YouTube cookies (Netscape cookies.txt) if YouTube bot-checks Render's IP.
       # Easiest: add a Render Secret File named "cookies.txt" (mounted at /etc/secrets/cookies.txt),
       # which WaveTube auto-detects. Alternatively set one of:
@@ -21,3 +16,5 @@ services:
       #   value: /etc/secrets/cookies.txt
       # - key: YT_COOKIES_B64
       #   sync: false   # paste base64-encoded cookies.txt when prompted
+      - key: PYTHONUNBUFFERED
+        value: "1"

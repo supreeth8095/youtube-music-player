@@ -646,3 +646,224 @@ def test_health_reports_js_runtime(client, js_env):
     data = client.get("/api/health").json()
     assert data["js_runtime"] == "deno"
     assert str(proj_deno) not in str(data) and str(root) not in str(data)
+
+
+# ---------------------------------------------------------------- Docker / HLS fallback
+def _hls(fid, proto="m3u8_native", acodec=None, vcodec="none", audio_ext="mp4", height=None, note=None, tbr=None):
+    f = {"format_id": fid, "ext": "mp4", "protocol": proto, "acodec": acodec, "vcodec": vcodec,
+         "audio_ext": audio_ext, "height": height, "tbr": tbr,
+         "url": f"https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/{fid}/index.m3u8"}
+    if note:
+        f["format_note"] = note
+    return f
+
+
+def test_hls_candidates_ordering_when_only_hls():
+    from app.services import youtube
+
+    info = {"formats": [
+        _hls("232", acodec="none", vcodec="avc1.64001F", audio_ext="none", height=720, tbr=380),
+        _hls("602", acodec="none", vcodec="vp09", audio_ext="none", height=144, tbr=100),  # video only
+        _hls("93", proto="m3u8", acodec="mp4a.40.2", vcodec="avc1", height=360, tbr=500),
+        _hls("91", proto="m3u8", acodec="mp4a.40.5", vcodec="avc1", height=144, tbr=100),
+        _hls("233", note="Default, low"),
+        _hls("234", note="Default, high"),
+        _fmt("140-dash", "m4a", proto="http_dash_segments"),
+    ]}
+    assert youtube.pick_candidates(info, "default") == []
+    hls = youtube.pick_hls_candidates(info, "default")
+    assert [c.format_id for c in hls] == ["234", "233", "91", "93"]
+    assert all(c.is_hls for c in hls)
+    assert hls[0].audio_only is True and hls[-1].audio_only is False
+    summary = youtube.format_summary(info)
+    assert "hls=6" in summary and "233:m3u8_native" in summary
+
+
+def test_resolve_uses_hls_when_no_direct(monkeypatch):
+    from app.services import youtube
+
+    monkeypatch.setattr(youtube, "cookies_configured", lambda: False)
+    monkeypatch.setattr(youtube, "_preferred_client", None)
+    monkeypatch.setattr(youtube, "_extract_sync", lambda vid, client, use_cookies=True: {
+        "formats": [_hls("234", note="Default, high")], "title": "t", "duration": 5})
+    info = youtube._resolve_sync("abcdefghijk")
+    assert info.candidates == [] and [c.format_id for c in info.hls_candidates] == ["234"]
+    assert youtube._usable(info)
+
+
+def test_cookie_clients_then_cookieless_android_vr(cookie_env, monkeypatch):
+    cookie_env.os.environ["YT_COOKIES_B64"] = _b64.b64encode(COOKIES).decode()
+    monkeypatch.setattr(cookie_env, "_preferred_client", None)
+    tried = []
+
+    def fake_extract(video_id, client, use_cookies=True):
+        tried.append((client, use_cookies))
+        if client == "android_vr" and not use_cookies:
+            return {"formats": [_fmt("18", "mp4", vcodec="avc1")]}
+        return {"formats": []}
+
+    monkeypatch.setattr(cookie_env, "_extract_sync", fake_extract)
+    info = cookie_env._resolve_sync("abcdefghijk")
+    assert tried[:5] == [(None, True), ("web", True), ("tv_samsung", True), ("web_safari", True), ("tv", True)]
+    assert tried[-1] == ("android_vr", False)
+    assert info.candidates and info.client == "android_vr (no cookies)"
+
+
+def test_health_reports_ffmpeg(client, monkeypatch):
+    from app.services import youtube
+
+    monkeypatch.setattr(youtube, "detect_ffmpeg", lambda: "/usr/bin/ffmpeg")
+    assert client.get("/api/health").json()["ffmpeg_available"] is True
+    monkeypatch.setattr(youtube, "detect_ffmpeg", lambda: None)
+    assert client.get("/api/health").json()["ffmpeg_available"] is False
+
+
+def _fake_ffmpeg(tmp_path, body: bytes) -> Path:
+    """A fake ffmpeg: records its pid, writes `body` to stdout (or nothing if body is empty)."""
+    script = tmp_path / f"fake_ffmpeg_{len(body)}"
+    payload = tmp_path / f"payload_{len(body)}.bin"
+    payload.write_bytes(body)
+    pidfile = tmp_path / "pids.txt"
+    script.write_text(
+        "#!/bin/sh\n"
+        f"echo $$ >> {pidfile}\n"
+        + (f"cat {payload}\n" if body else "echo 'boom: bad url' >&2\nexit 1\n")
+    )
+    os.chmod(script, 0o755)
+    return script
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    # Zombies still respond to kill(pid, 0); check /proc state.
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        return state != "Z"
+    except OSError:
+        return True
+
+
+def _hls_info(video_id, direct=None):
+    from app.services import youtube
+
+    hls = youtube.StreamCandidate(
+        url="https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/index.m3u8",
+        headers={"User-Agent": "UA", "Referer": "https://www.youtube.com/"}, content_type="audio/mpeg",
+        ext="mp4", format_id="234", protocol="m3u8_native", client="default", is_hls=True)
+    return youtube.StreamInfo(video_id=video_id, candidates=list(direct or []), hls_candidates=[hls])
+
+
+def _wait_dead(pids, timeout=5.0):
+    import time
+
+    end = time.time() + timeout
+    while time.time() < end and any(_pid_alive(p) for p in pids):
+        time.sleep(0.1)
+    return not any(_pid_alive(p) for p in pids)
+
+
+MP3 = b"ID3\x04\x00\x00\x00\x00\x00\x00" + b"\xff\xfb\x90\x00" * 4000
+
+
+def test_stream_hls_fallback_when_no_direct(client, monkeypatch, tmp_path):
+    import sys
+
+    if sys.platform == "win32":
+        pytest.skip("fake ffmpeg shell script")
+    from app.services import youtube
+
+    fake = _fake_ffmpeg(tmp_path, MP3)
+    monkeypatch.setattr(youtube, "detect_ffmpeg", lambda: str(fake))
+
+    async def fake_resolve(video_id, force_refresh=False, skip_clients=None):
+        info = _hls_info(video_id)
+        youtube._stream_cache[video_id] = info
+        return info
+
+    monkeypatch.setattr(youtube, "resolve_stream", fake_resolve)
+    r = client.get("/api/stream/abcdefghijk")
+    assert r.status_code == 200
+    assert r.headers["content-type"] == "audio/mpeg"
+    assert r.headers["accept-ranges"] == "none"
+    assert r.content.startswith(b"ID3") and MP3[:64] == r.content[:64]
+    pids = [int(x) for x in (tmp_path / "pids.txt").read_text().split()]
+    assert pids and _wait_dead(pids), "ffmpeg process was not cleaned up"
+
+
+def test_stream_hls_fallback_after_direct_403(client, monkeypatch, tmp_path):
+    import sys
+
+    if sys.platform == "win32":
+        pytest.skip("fake ffmpeg shell script")
+    from app.services import youtube
+
+    fake = _fake_ffmpeg(tmp_path, MP3)
+    monkeypatch.setattr(youtube, "detect_ffmpeg", lambda: str(fake))
+    monkeypatch.setattr("app.main.RETRY_BUDGET_SECONDS", 0.0)
+    direct = youtube.StreamCandidate(url="https://media.example/a?itag=140&clen=100", headers={}, content_type="audio/mp4",
+                                     ext="m4a", format_id="140", protocol="https", client="default")
+
+    async def fake_resolve(video_id, force_refresh=False, skip_clients=None):
+        info = _hls_info(video_id, [direct])
+        youtube._stream_cache[video_id] = info
+        return info
+
+    monkeypatch.setattr(youtube, "resolve_stream", fake_resolve)
+    client.app_module.app.state.http = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda req: httpx.Response(403, content=b"denied")))
+    r = client.get("/api/stream/abcdefghijk", headers={"Range": "bytes=0-1000"})
+    assert r.status_code == 200 and r.headers["content-type"] == "audio/mpeg"
+    assert r.content.startswith(b"ID3")
+    pids = [int(x) for x in (tmp_path / "pids.txt").read_text().split()]
+    assert _wait_dead(pids)
+
+
+def test_stream_hls_ffmpeg_failure_returns_502(client, monkeypatch, tmp_path):
+    import sys
+
+    if sys.platform == "win32":
+        pytest.skip("fake ffmpeg shell script")
+    from app.services import youtube
+
+    fake = _fake_ffmpeg(tmp_path, b"")
+    monkeypatch.setattr(youtube, "detect_ffmpeg", lambda: str(fake))
+
+    async def fake_resolve(video_id, force_refresh=False, skip_clients=None):
+        info = _hls_info(video_id)
+        youtube._stream_cache[video_id] = info
+        return info
+
+    monkeypatch.setattr(youtube, "resolve_stream", fake_resolve)
+    r = client.get("/api/stream/abcdefghijk")
+    assert r.status_code == 502
+
+
+def test_stream_hls_without_ffmpeg_returns_502(client, monkeypatch):
+    from app.services import youtube
+
+    monkeypatch.setattr(youtube, "detect_ffmpeg", lambda: None)
+
+    async def fake_resolve(video_id, force_refresh=False, skip_clients=None):
+        info = _hls_info(video_id)
+        youtube._stream_cache[video_id] = info
+        return info
+
+    monkeypatch.setattr(youtube, "resolve_stream", fake_resolve)
+    r = client.get("/api/stream/abcdefghijk")
+    assert r.status_code == 502
+    assert "ffmpeg" in r.json()["detail"]
+
+
+def test_ffmpeg_command_passes_headers():
+    from app import main
+    from app.services import youtube
+
+    cand = _hls_info("abcdefghijk").hls_candidates[0]
+    cmd = main._ffmpeg_command("/usr/bin/ffmpeg", cand)
+    assert cmd[-8:] == ["-vn", "-c:a", "libmp3lame", "-b:a", "128k", "-f", "mp3", "pipe:1"]
+    assert cmd[cmd.index("-user_agent") + 1] == "UA"
+    assert cmd[cmd.index("-headers") + 1] == "Referer: https://www.youtube.com/\r\n"
+    assert "-reconnect" in cmd and cand.url in cmd

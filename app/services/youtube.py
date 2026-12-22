@@ -321,6 +321,7 @@ class StreamCandidate:
     client: str
     audio_only: bool = True
     failed: bool = False
+    is_hls: bool = False  # True for HLS (m3u8) playlists, streamed via ffmpeg
 
     @property
     def label(self) -> str:
@@ -336,6 +337,8 @@ class StreamInfo:
     resolved_at: float = field(default_factory=time.time)
     client: str = "default"
     last_good: Optional[StreamCandidate] = None
+    # HLS (m3u8) audio fallbacks, used only when no direct https candidate can be delivered.
+    hls_candidates: list[StreamCandidate] = field(default_factory=list)
 
     # Backwards-compatible accessors for the primary candidate.
     @property
@@ -411,6 +414,88 @@ def _rank(fmt: dict[str, Any]) -> tuple:
     )
 
 
+HLS_PROTOCOLS = {"m3u8", "m3u8_native"}
+
+
+def _is_hls(fmt: dict[str, Any]) -> bool:
+    proto = (fmt.get("protocol") or "").lower()
+    url = fmt.get("url") or ""
+    return proto in HLS_PROTOCOLS or ".m3u8" in url or "/manifest/hls" in url
+
+
+def _hls_kind(fmt: dict[str, Any]) -> Optional[str]:
+    """'audio' for audio-only HLS, 'muxed' for HLS with both audio and video, None if unusable."""
+    acodec = fmt.get("acodec")
+    vcodec = fmt.get("vcodec")
+    audio_only = vcodec in (None, "none") and (
+        acodec not in (None, "none")
+        # YouTube's audio-only HLS renditions (itag 233/234) report acodec=None but audio_ext set.
+        or (acodec is None and fmt.get("audio_ext") not in (None, "none"))
+    )
+    if audio_only:
+        return "audio"
+    if acodec not in (None, "none") and vcodec not in (None, "none"):
+        return "muxed"
+    return None  # video-only or unknown
+
+
+def _hls_rank(fmt: dict[str, Any]) -> tuple:
+    kind = _hls_kind(fmt)
+    if kind == "audio":
+        # Best audio first (itag 234 "high" before 233 "low").
+        note = (fmt.get("format_note") or "").lower()
+        return (0, 0 if "high" in note else 1, -(fmt.get("abr") or fmt.get("tbr") or 0))
+    # Muxed: lowest resolution / bitrate first so ffmpeg only has to pull a little video.
+    return (1, fmt.get("height") or 9999, fmt.get("tbr") or 99999)
+
+
+def pick_hls_candidates(info: dict[str, Any], client: str) -> list[StreamCandidate]:
+    """Ordered HLS (m3u8) fallbacks: audio-only renditions first, then low muxed renditions."""
+    formats = [f for f in (info.get("formats") or []) if f.get("url") and _is_hls(f) and _hls_kind(f)]
+    formats.sort(key=_hls_rank)
+    seen: set[str] = set()
+    out: list[StreamCandidate] = []
+    for f in formats:
+        if f["url"] in seen:
+            continue
+        seen.add(f["url"])
+        out.append(
+            StreamCandidate(
+                url=f["url"],
+                headers=_clean_headers(f, info),
+                content_type="audio/mpeg",
+                ext=f.get("ext"),
+                format_id=str(f.get("format_id") or "?"),
+                protocol=(f.get("protocol") or "m3u8_native"),
+                client=client,
+                audio_only=_hls_kind(f) == "audio",
+                is_hls=True,
+            )
+        )
+    return out
+
+
+def format_summary(info: dict[str, Any]) -> str:
+    """Concise description of the formats a client returned, for actionable logs."""
+    formats = list(info.get("formats") or [])
+    hls = [f for f in formats if _is_hls(f)]
+    direct = [f for f in formats if _is_direct(f)]
+    sample = [
+        f"{f.get('format_id')}:{f.get('protocol')}:{f.get('acodec')}:{f.get('vcodec')}"
+        for f in formats
+        if (f.get("protocol") or "") != "mhtml"
+    ][:6]
+    return (
+        f"formats={len(formats)}, direct={len(direct)}, hls={len(hls)}, "
+        f"sample [format_id:protocol:acodec:vcodec]: {', '.join(sample) or 'none'}"
+    )
+
+
+def detect_ffmpeg() -> Optional[str]:
+    """Path to ffmpeg, or None. ffmpeg is only needed for the HLS fallback."""
+    return shutil.which("ffmpeg")
+
+
 def pick_candidates(info: dict[str, Any], client: str) -> list[StreamCandidate]:
     """Ordered list of directly streamable formats (no HLS/DASH manifests)."""
     formats = list(info.get("formats") or [])
@@ -443,7 +528,7 @@ def pick_candidates(info: dict[str, Any], client: str) -> list[StreamCandidate]:
     return out
 
 
-def _extract_sync(video_id: str, client: Optional[str]) -> dict[str, Any]:
+def _extract_sync(video_id: str, client: Optional[str], use_cookies: bool = True) -> dict[str, Any]:
     opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
@@ -456,7 +541,8 @@ def _extract_sync(video_id: str, client: Optional[str]) -> dict[str, Any]:
         # "Requested format is not available"; we inspect every returned format ourselves.
         "ignore_no_formats_error": True,
     }
-    cookies = _apply_cookies(opts)
+    if use_cookies:
+        _apply_cookies(opts)
     _apply_js_runtime(opts)
     if client:
         opts["extractor_args"] = {"youtube": {"player_client": [client]}}
@@ -490,41 +576,91 @@ def _client_order_for_request(skip: Optional[set[str]] = None) -> list[Optional[
 
 
 def _resolve_sync(video_id: str, skip_clients: Optional[set[str]] = None) -> StreamInfo:
-    """Extract with a chain of player clients until one yields direct audio candidates."""
-    global _preferred_client
+    """Extract with a chain of player clients until one yields direct audio candidates.
+
+    HLS (m3u8) audio formats are collected along the way and returned as a fallback when no client
+    yields a direct https audio format. With cookies, if every cookie-compatible client yields
+    nothing usable, android_vr is retried once without cookies.
+    """
     errors: list[str] = []
+    hls_pool: list[StreamCandidate] = []
+    hls_meta: dict[str, Any] = {}
     order = _client_order_for_request(skip_clients)
     log.info(
-        "resolve %s: trying clients %s (cookies=%s, js_runtime=%s)",
+        "resolve %s: trying clients %s (cookies=%s, js_runtime=%s, ffmpeg=%s)",
         video_id, ", ".join(c or "default" for c in order), cookies_configured(), js_runtime_name() or "none",
+        bool(detect_ffmpeg()),
     )
-    for client in order:
-        name = client or "default"
+
+    attempts: list[tuple[Optional[str], bool]] = [(c, True) for c in order]
+    idx = 0
+    while idx < len(attempts):
+        client, use_cookies = attempts[idx]
+        idx += 1
+        name = (client or "default") + ("" if use_cookies else " (no cookies)")
         t0 = time.time()
         try:
-            info = _extract_sync(video_id, client)
+            info = _extract_sync(video_id, client) if use_cookies else _extract_sync(video_id, client, use_cookies=False)
         except Exception as exc:
             msg = clean_error(exc)
             errors.append(f"{name}: {msg}")
             log.info("resolve %s: client %s failed (%s)", video_id, name, msg)
-            continue
-        candidates = pick_candidates(info, name)
-        if not candidates:
+            info = None
+        if info is not None:
+            candidates = pick_candidates(info, name)
+            hls = pick_hls_candidates(info, name)
+            if hls:
+                known = {h.url for h in hls_pool}
+                hls_pool.extend(h for h in hls if h.url not in known)
+                hls_meta.setdefault("title", info.get("title"))
+                hls_meta.setdefault("duration", info.get("duration"))
+            if candidates:
+                duration = info.get("duration")
+                log.info(
+                    "resolve %s: client %s ok in %.1fs, %d direct candidate(s): %s; %d HLS fallback(s)",
+                    video_id, name, time.time() - t0, len(candidates),
+                    ", ".join(c.label for c in candidates[:6]), len(hls_pool),
+                )
+                return StreamInfo(
+                    video_id=video_id,
+                    candidates=candidates,
+                    hls_candidates=list(hls_pool),
+                    title=info.get("title"),
+                    duration=int(duration) if isinstance(duration, (int, float)) else None,
+                    client=name,
+                )
             errors.append(f"{name}: no direct audio stream")
-            log.info("resolve %s: client %s returned no direct (https) audio formats", video_id, name)
-            continue
-        duration = info.get("duration")
+            log.info(
+                "resolve %s: client %s returned no direct (https) audio formats (%s; usable HLS audio=%d)",
+                video_id, name, format_summary(info), len(hls),
+            )
+
+        # After the last cookie client, if nothing usable was found, try android_vr without cookies.
+        if (
+            idx == len(order)
+            and cookies_configured()
+            and not hls_pool
+            and not any(c == "android_vr" and not ck for c, ck in attempts)
+            and not (skip_clients and "android_vr (no cookies)" in skip_clients)
+        ):
+            log.info("resolve %s: cookie clients gave no usable formats; trying android_vr without cookies", video_id)
+            attempts.append(("android_vr", False))
+
+    if hls_pool:
+        duration = hls_meta.get("duration")
         log.info(
-            "resolve %s: client %s ok in %.1fs, %d candidate(s): %s",
-            video_id, name, time.time() - t0, len(candidates), ", ".join(c.label for c in candidates[:6]),
+            "resolve %s: no direct audio from any client; using %d HLS fallback(s): %s",
+            video_id, len(hls_pool), ", ".join(h.label for h in hls_pool[:6]),
         )
         return StreamInfo(
             video_id=video_id,
-            candidates=candidates,
-            title=info.get("title"),
+            candidates=[],
+            hls_candidates=hls_pool,
+            title=hls_meta.get("title"),
             duration=int(duration) if isinstance(duration, (int, float)) else None,
-            client=name,
+            client=hls_pool[0].client,
         )
+
     msgs = [e.split(": ", 1)[1] if ": " in e else e for e in errors]
     if msgs and len(set(msgs)) == 1:
         detail = msgs[0]  # every client failed for the same reason
@@ -539,7 +675,7 @@ def _is_fresh(info: StreamInfo) -> bool:
 
 
 def _usable(info: StreamInfo) -> bool:
-    return _is_fresh(info) and bool(info.candidates)
+    return _is_fresh(info) and bool(info.candidates or info.hls_candidates)
 
 
 def note_success(client: str) -> None:

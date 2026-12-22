@@ -51,6 +51,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             "via fallback clients, but with YouTube cookies some clients need Deno to unlock audio formats."
         )
     log.info("YouTube cookies configured: %s", youtube.cookies_configured())
+    if youtube.detect_ffmpeg():
+        log.info("ffmpeg available: True (HLS fallback enabled)")
+    else:
+        log.info("ffmpeg available: False (direct https streaming only; HLS fallback disabled)")
     try:
         yield
     finally:
@@ -81,7 +85,8 @@ async def health():
 
     return {"status": "ok", "app": "WaveTube", "yt_dlp_version": yt_dlp.version.__version__,
             "cookies_configured": youtube.cookies_configured(),
-            "js_runtime": youtube.js_runtime_name(), **youtube.cache_stats()}
+            "js_runtime": youtube.js_runtime_name(),
+            "ffmpeg_available": bool(youtube.detect_ffmpeg()), **youtube.cache_stats()}
 
 
 # --------------------------------------------------------------------------- search
@@ -205,6 +210,148 @@ async def _try_candidates(
     return None, None, False, errors
 
 
+# ------------------------------------------------------------------ HLS fallback (ffmpeg)
+FFMPEG_FIRST_CHUNK_TIMEOUT = 25.0
+MAX_HLS_CANDIDATES = 4
+
+
+async def _stop_process(proc: "asyncio.subprocess.Process") -> None:
+    """Terminate, then kill, and always reap the process (no zombies)."""
+    if proc.returncode is None:
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=3)
+        except asyncio.TimeoutError:
+            pass
+    if proc.returncode is None:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+    await proc.wait()
+
+
+def _ffmpeg_command(ffmpeg: str, cand: youtube.StreamCandidate) -> list[str]:
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error",
+           "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
+    ua = None
+    extra: list[str] = []
+    for k, v in (cand.headers or {}).items():
+        if not v:
+            continue
+        if k.lower() == "user-agent":
+            ua = str(v)
+        elif k.lower() in ("referer", "cookie", "origin"):
+            extra.append(f"{k}: {v}")
+    if ua:
+        cmd += ["-user_agent", ua]
+    if extra:
+        cmd += ["-headers", "".join(h + "\r\n" for h in extra)]
+    cmd += ["-i", cand.url, "-vn", "-c:a", "libmp3lame", "-b:a", "128k", "-f", "mp3", "pipe:1"]
+    return cmd
+
+
+async def _start_hls_ffmpeg(
+    ffmpeg: str, cand: youtube.StreamCandidate, video_id: str
+) -> Optional[tuple["asyncio.subprocess.Process", bytes, str]]:
+    """Start ffmpeg for an HLS candidate and wait for its first audio bytes.
+
+    Returns (process, first_chunk, stderr_excerpt) or None if ffmpeg produced no audio.
+    """
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *_ffmpeg_command(ffmpeg, cand),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except OSError as exc:
+        log.warning("stream %s: could not start ffmpeg: %s", video_id, exc)
+        return None
+    try:
+        first = await asyncio.wait_for(proc.stdout.read(CHUNK_SIZE), timeout=FFMPEG_FIRST_CHUNK_TIMEOUT)
+    except asyncio.TimeoutError:
+        first = b""
+        log.info("stream %s: HLS %s -> ffmpeg produced no audio within %.0fs", video_id, cand.label, FFMPEG_FIRST_CHUNK_TIMEOUT)
+    except BaseException:
+        await _stop_process(proc)
+        raise
+    if not first:
+        await _stop_process(proc)
+        err = b""
+        try:
+            err = await asyncio.wait_for(proc.stderr.read(), timeout=2)
+        except Exception:
+            pass
+        excerpt = " ".join(err.decode("utf-8", "replace").split())[-200:]
+        log.info("stream %s: HLS %s -> ffmpeg failed%s", video_id, cand.label, f" ({excerpt})" if excerpt else "")
+        return None
+    return proc, first, ""
+
+
+async def _hls_response(info: youtube.StreamInfo, video_id: str, method: str):
+    """Stream the best HLS candidate through ffmpeg as MP3, on the fly (nothing written to disk)."""
+    ffmpeg = youtube.detect_ffmpeg()
+    if not ffmpeg or not info.hls_candidates:
+        return None
+    if method == "HEAD":
+        from fastapi import Response
+
+        return Response(status_code=200, media_type="audio/mpeg",
+                        headers={"Accept-Ranges": "none", "Cache-Control": "no-store"})
+    for cand in info.hls_candidates[:MAX_HLS_CANDIDATES]:
+        started = await _start_hls_ffmpeg(ffmpeg, cand, video_id)
+        if started is None:
+            continue
+        proc, first, _ = started
+        log.info("stream %s: HLS fallback %s -> ffmpeg MP3 pipe started", video_id, cand.label)
+        youtube.note_success(cand.client)
+
+        async def body():
+            try:
+                yield first
+                while True:
+                    chunk = await proc.stdout.read(CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                # Runs when the stream ends, or when the client disconnects / skips the track.
+                # Shielded so cleanup still finishes if this task is being cancelled.
+                try:
+                    await asyncio.shield(_stop_process(proc))
+                except asyncio.CancelledError:
+                    if proc.returncode is None:
+                        try:
+                            proc.kill()
+                        except ProcessLookupError:
+                            pass
+                    raise
+                log.info("stream %s: HLS ffmpeg process stopped (exit %s)", video_id, proc.returncode)
+
+        return StreamingResponse(
+            body(),
+            status_code=200,
+            media_type="audio/mpeg",
+            headers={"Accept-Ranges": "none", "Cache-Control": "no-store"},
+        )
+    return None
+
+
+async def _hls_or_502(video_id: str, request: Request, detail: str):
+    info = youtube.cached_stream(video_id)
+    if info is not None and info.hls_candidates:
+        resp = await _hls_response(info, video_id, request.method)
+        if resp is not None:
+            return resp
+        if not youtube.detect_ffmpeg():
+            detail += " HLS formats are available but ffmpeg is not installed."
+    log.warning("stream %s: failed - %s", video_id, detail)
+    raise HTTPException(status_code=502, detail=detail)
+
 @app.api_route("/api/stream/{video_id}", methods=["GET", "HEAD"])
 async def stream(video_id: str, request: Request):
     """Proxy the audio stream for a video, honouring Range requests (seeking).
@@ -222,6 +369,10 @@ async def stream(video_id: str, request: Request):
         log.warning("stream %s: resolve failed: %s", video_id, exc)
         raise HTTPException(status_code=502, detail=f"Could not load this track: {exc}") from exc
 
+    if not info.candidates:
+        # Only HLS formats were found: go straight to the ffmpeg fallback.
+        return await _hls_or_502(video_id, request, "No direct audio stream is available for this track.")
+
     errors: list[str] = []
     upstream = cand = None
     via_query = False
@@ -237,6 +388,7 @@ async def stream(video_id: str, request: Request):
         # Re-resolve (fresh URLs, other player clients first) and keep retrying for a short while:
         # googlevideo 403s are frequently transient and clear up after a few seconds.
         tried = {c.client for c in info.candidates}
+        previous_info = info
         youtube.invalidate_stream(video_id)
         log.info("stream %s: all candidates refused (%s); re-resolving", video_id, "; ".join(errors[-4:]))
         try:
@@ -245,7 +397,15 @@ async def stream(video_id: str, request: Request):
             try:
                 info = await youtube.resolve_stream(video_id, force_refresh=True)
             except youtube.YouTubeError as exc:
+                if previous_info.hls_candidates and youtube.detect_ffmpeg():
+                    resp = await _hls_response(previous_info, video_id, request.method)
+                    if resp is not None:
+                        return resp
                 raise HTTPException(status_code=502, detail=f"Could not refresh this track: {exc}") from exc
+        if not info.hls_candidates and previous_info.hls_candidates:
+            info.hls_candidates = previous_info.hls_candidates
+        if not info.candidates and info.hls_candidates:
+            return await _hls_or_502(video_id, request, "No direct audio stream is available for this track.")
         refreshed = False
         for attempt in range(PASSES_AFTER_RERESOLVE):
             upstream, cand, via_query, errs = await _try_candidates(client, info, range_header, video_id)
@@ -263,8 +423,10 @@ async def stream(video_id: str, request: Request):
 
     if upstream is None or cand is None:
         summary = "; ".join(errors[-3:]) or "no playable audio stream"
-        log.warning("stream %s: failed - %s", video_id, summary)
-        raise HTTPException(status_code=502, detail=f"YouTube refused the audio stream ({summary}).")
+        # Direct https formats all failed: fall back to HLS via ffmpeg when possible.
+        if info.hls_candidates and youtube.detect_ffmpeg():
+            log.info("stream %s: direct formats failed (%s); trying HLS fallback", video_id, summary)
+        return await _hls_or_502(video_id, request, f"YouTube refused the audio stream ({summary}).")
 
     if upstream.status_code == 416:
         headers = {"Content-Range": upstream.headers.get("content-range", ""), "Accept-Ranges": "bytes"}

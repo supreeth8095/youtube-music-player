@@ -35,6 +35,7 @@ Built with **Python + FastAPI + yt-dlp** on the backend and a **zero-build HTML/
 2. The backend uses **yt-dlp** (`download=False`) to extract the list of **direct HTTPS audio stream URLs** for that video. HLS (`m3u8`) and DASH manifest formats are ignored because the browser's `<audio>` element cannot play them directly. Candidates are ordered by preference (Opus/WebM itag 251 → AAC/M4A itag 140 → 250 → 249 → 139, with progressive muxed MP4 as a last resort) and cached in memory for 20 minutes, so seeking or replaying doesn't call yt-dlp again. If YouTube's default player client fails (for example with *"The page needs to be reloaded"*), WaveTube automatically retries extraction with other clients (`android_vr`, `tv_samsung`, `ios`, `web_safari`, `tv`). No cookies, Deno or Node.js are required for local use.
 3. FastAPI then **proxies** that stream with `httpx`: it forwards the browser's `Range` header to YouTube and streams the response back in 64 KB chunks, preserving `206 Partial Content`, `Content-Range`, `Content-Length` and `Accept-Ranges: bytes`. YouTube sometimes answers individual stream URLs with a temporary **HTTP 403**. When that happens the proxy tries the same format with the `range=` query form, then the next candidate format, retries, and finally re-resolves fresh URLs (also trying other player clients) before giving up. The `Content-Type` sent to the browser always matches the actual container (`audio/webm` or `audio/mp4`).
 4. The browser's **native HTML5 `<audio>` player** plays the chunks as they arrive and requests further byte ranges when you seek.
+5. **HLS fallback:** if no client returns a direct HTTPS audio format, or every direct format keeps being refused, and `ffmpeg` is installed, WaveTube takes YouTube's HLS (`m3u8`) audio (audio-only renditions first, then low-resolution muxed ones) and pipes it through `ffmpeg` (`-vn -c:a libmp3lame -b:a 128k -f mp3 pipe:1`). The MP3 bytes are streamed to the browser as they are produced (`200 OK`, `audio/mpeg`, `Accept-Ranges: none`), with nothing written to disk. WaveTube waits for ffmpeg's first audio bytes before answering, so a broken HLS URL moves on to the next candidate or returns a clean error instead of an empty response. The ffmpeg process is stopped and reaped when the track ends or the listener skips/disconnects. HLS playback is a continuous stream, so seeking inside the track is not available in this mode.
 
 Because of this, **no VLC installation is needed** and **no full MP3 files are downloaded** — audio only ever passes through memory.
 
@@ -59,6 +60,9 @@ youtube-music-player/
 ├── data/                    # library.db is created here on first start
 ├── tests/
 │   └── test_api.py          # pytest suite (no network needed)
+├── Dockerfile               # Render Docker image (Python 3.12 + Deno + ffmpeg)
+├── .dockerignore
+├── render.yaml              # Render Blueprint (runtime: docker)
 ├── requirements.txt
 ├── run.py                   # python run.py
 ├── pytest.ini
@@ -162,35 +166,51 @@ The suite covers health, the UI, search validation and mocked search, playlist C
 - **No sound** — check the volume slider / mute button in the player bar and your system volume.
 - **A song won't play** — some videos are region-locked, age-restricted, private or live streams. WaveTube shows a toast with the real reason and skips to the next track in the queue. Click **Play** (or the toast's **Retry**) to reload the current track.
 - **Watch the terminal** — the server logs every resolve and stream attempt, e.g. `resolve P5vvOZRO9JU: client default ok ...` and `stream P5vvOZRO9JU: itag 251 webm/https via default (Range header) -> HTTP 206 audio/webm`. If playback fails, these lines show which format/client YouTube refused.
-- **Optional: install Deno** — recent yt-dlp versions use a JavaScript runtime (Deno) to solve YouTube's signature challenges. WaveTube detects Deno automatically (including one installed in `~/.deno/bin` or on `PATH`, or Node on `PATH`) and works without it by falling back across player clients, but it is recommended when you use YouTube cookies. On Render, `render.yaml` installs it for you.
+- **Optional: install Deno** — recent yt-dlp versions use a JavaScript runtime (Deno) to solve YouTube's signature challenges. WaveTube detects Deno automatically (including one installed in `~/.deno/bin` or on `PATH`, or Node on `PATH`) and works without it by falling back across player clients, but it is recommended when you use YouTube cookies. On Render, the `Dockerfile` installs it for you.
 - **Reset the library** — stop the app and delete `data/library.db` (it is recreated on the next start).
-- **ffmpeg is not required** — WaveTube never converts or downloads audio; the browser plays YouTube's native audio streams.
+- **ffmpeg is optional locally** — WaveTube plays YouTube's native direct audio streams without it. If direct streams are unavailable and `ffmpeg` is installed, WaveTube falls back to YouTube's HLS (`m3u8`) audio and converts it to MP3 on the fly (nothing is saved to disk). The Render Docker image includes ffmpeg.
 
-## Deploying to Render
+## Deploying to Render (Docker)
 
-WaveTube can run as a Render **Web Service**. The included `render.yaml` is a Render Blueprint with everything preconfigured.
+WaveTube runs on Render as a **Docker** web service. The included `Dockerfile` builds a `python:3.12-slim` image that contains:
 
-### 1. Put the project on GitHub
+- **Deno** in `/usr/local/bin/deno`: the JavaScript runtime yt-dlp needs to solve YouTube's signature challenges, especially when YouTube cookies are used.
+- **ffmpeg**: used for the HLS (`m3u8`) fallback, which converts HLS audio to MP3 and streams it on the fly.
 
-Create a GitHub repository and upload the contents of the `youtube-music-player/` folder (including `render.yaml`, `requirements.txt` and `app/`). Upload the files with GitHub’s “Add file → Upload files”, or push them with your own git setup.
+`render.yaml` is a Render Blueprint set to `runtime: docker`, so Render builds the `Dockerfile` and ignores any Python build/start commands. `.dockerignore` keeps caches, local data and virtualenvs out of the image.
 
-### 2. Create the service
+### Switching an existing Render service to Docker
 
-**Option A — Blueprint (recommended):** In the Render Dashboard choose **New → Blueprint**, connect the repository and confirm. Render reads `render.yaml` and creates the `wavetube` web service.
+Render does not let you change a service's runtime/language after it is created, and an existing Python service keeps its own Build/Start commands from the dashboard (that is why an updated `render.yaml` had no effect). Create a new Docker service from the same repository:
 
-**Option B — Manual Web Service:** Choose **New → Web Service**, connect the repository and set:
+1. Upload the updated project (including `Dockerfile`, `.dockerignore` and `render.yaml`) to the GitHub repository.
+2. In the Render Dashboard choose **New → Web Service**, connect the same repository, and set:
+   - **Language / Runtime:** `Docker`
+   - **Dockerfile Path:** `./Dockerfile`
+   - **Instance type:** Free (or your choice)
+   - **Health Check Path:** `/api/health`
+   - Leave Build/Start commands empty; the Dockerfile's `CMD` starts uvicorn on `$PORT`.
+3. If you use YouTube cookies, add the same **Secret File** again: **Environment → Secret Files → Add Secret File**, filename `cookies.txt`, same contents. Secret Files belong to one service, so the new service needs its own copy.
+4. Deploy, then open `https://<new-app>.onrender.com/api/health` and check for `"js_runtime": "deno"`, `"ffmpeg_available": true` and, if cookies are used, `"cookies_configured": true`.
+5. Once the new service works, suspend or delete the old Python service.
 
-| Setting | Value |
-|---|---|
-| Language / Runtime | Python 3 |
-| Build Command | `CI=1 DENO_INSTALL="$PWD/.deno" sh -c 'curl -fsSL https://deno.land/install.sh \| sh -s -- --no-modify-path' && pip install -r requirements.txt` |
-| Start Command | `PATH="$PWD/.deno/bin:$PATH" uvicorn app.main:app --host 0.0.0.0 --port $PORT` |
-| Health Check Path | `/api/health` |
-| Environment variable | `PYTHON_VERSION` = `3.12.8` |
+Alternatively, use **New → Blueprint**: Render reads `render.yaml` and creates a Docker service named `wavetube`.
 
-`render.yaml` automatically installs **Deno** into a `.deno/` folder inside the project during the build. yt-dlp needs a JavaScript runtime (Deno) to solve YouTube's signature challenges, which matter especially when YouTube cookies are used: without Deno, logged-in player clients can fail with `Requested format is not available`. The start command puts `.deno/bin` on `PATH`. If you create the service manually (Option B), use the Build and Start commands in the table above so Deno is installed too. Optionally set `YT_JS_RUNTIME_PATH` to the full path of a Deno or Node executable to override auto-detection.
+### Creating a new Docker Web Service
 
-After the deploy finishes, open the `https://wavetube-xxxx.onrender.com` URL Render shows. Then open `https://<your-app>.onrender.com/api/health` and check that it reports `"js_runtime": "deno"`. The Render logs also show a line `JavaScript runtime for yt-dlp: deno` at startup.
+Choose **New → Web Service**, connect the repository, select **Docker** as the runtime, keep the Dockerfile path `./Dockerfile`, set the health check path to `/api/health`, and deploy.
+
+### Checking the deploy
+
+The startup logs show:
+
+```
+JavaScript runtime for yt-dlp: deno
+YouTube cookies configured: True
+ffmpeg available: True (HLS fallback enabled)
+```
+
+If playback fails, the logs show what each player client returned, e.g. `client web returned no direct (https) audio formats (formats=3, direct=0, hls=0, sample ...)` and whether the HLS fallback was used (`HLS fallback ... -> ffmpeg MP3 pipe started`).
 
 ### 3. YouTube cookies (only if YouTube blocks the server)
 
