@@ -170,47 +170,29 @@ The suite covers health, the UI, search validation and mocked search, playlist C
 - **Reset the library** — stop the app and delete `data/library.db` (it is recreated on the next start).
 - **ffmpeg is optional locally** — WaveTube plays YouTube's native direct audio streams without it. If direct streams are unavailable and `ffmpeg` is installed, WaveTube falls back to YouTube's HLS (`m3u8`) audio and converts it to MP3 on the fly (nothing is saved to disk). The Render Docker image includes ffmpeg.
 
-## Deploying to Render (Docker)
+## Deploying to Render (existing Python service)
 
-WaveTube runs on Render as a **Docker** web service. The included `Dockerfile` builds a `python:3.12-slim` image that contains:
+Keep your current Render service as it is (Python runtime). **Do not change the Build Command or the Start Command** (`uvicorn app.main:app --host 0.0.0.0 --port $PORT`).
 
-- **Deno** in `/usr/local/bin/deno`: the JavaScript runtime yt-dlp needs to solve YouTube's signature challenges, especially when YouTube cookies are used.
-- **ffmpeg**: used for the HLS (`m3u8`) fallback, which converts HLS audio to MP3 and streams it on the fly.
+1. Upload the contents of this zip to your GitHub repository, replacing `requirements.txt`, `README.md` and the `app` folder (keep your other files).
+2. In Render, resume the service if it is suspended, then choose **Manual Deploy → Deploy latest commit**.
+3. Wait until the deploy shows **Live**. The first start downloads the PO-token helper in the background, so give it about a minute.
+4. Open `https://wavetube.onrender.com/api/health`. It should show `"js_runtime": "deno"` and, after a minute, `"pot_provider": true`.
+5. Open `https://wavetube.onrender.com/api/diagnose/kJQP7kiw5Fk`. It reports whether the server itself could get audio from YouTube.
+6. Play a song in the app on your phone.
 
-`render.yaml` is a Render Blueprint set to `runtime: docker`, so Render builds the `Dockerfile` and ignores any Python build/start commands. `.dockerignore` keeps caches, local data and virtualenvs out of the image.
+### How playback works (fallbacks, in order)
 
-### Switching an existing Render service to Docker
+1. **Server stream (ad-free).** The server asks YouTube for audio with yt-dlp, using Deno and, when ready, PO tokens (proof-of-origin tokens that YouTube asks some clients for). It tries the default client, then `web`, `tv_samsung`, `web_safari`, `tv`, `tv_downgraded`, `web_embedded`, `mweb` and `web_music` with your cookies. If all of those fail, it retries `visionos`, default, `ios_producer`, `android_vr`, `tv_simply`, `web_music` and `ios` without cookies.
+2. **HLS fallback.** If YouTube only offers HLS audio, the server converts it to MP3 with ffmpeg on the fly.
+3. **Retries.** Refused streams (often temporary 403 errors) are retried with fresh URLs and other clients for up to about 25 seconds.
+4. **Browser playback.** If the server still cannot get audio (for example because YouTube refuses Render's cloud IP), the page plays the song with YouTube's embedded player, shown in a small panel at the bottom right. Your phone talks to YouTube directly, so Render's IP does not matter. The player bar's play/pause, next, previous, seek and volume controls still work, and the next song starts automatically. YouTube's embedded player can show ads, and a few videos may refuse to play inside other sites; those are skipped as before.
 
-Render does not let you change a service's runtime/language after it is created, and an existing Python service keeps its own Build/Start commands from the dashboard (that is why an updated `render.yaml` had no effect). Create a new Docker service from the same repository:
+### Logs
 
-1. Upload the updated project (including `Dockerfile`, `.dockerignore` and `render.yaml`) to the GitHub repository.
-2. In the Render Dashboard choose **New → Web Service**, connect the same repository, and set:
-   - **Language / Runtime:** `Docker`
-   - **Dockerfile Path:** `./Dockerfile`
-   - **Instance type:** Free (or your choice)
-   - **Health Check Path:** `/api/health`
-   - Leave Build/Start commands empty; the Dockerfile's `CMD` starts uvicorn on `$PORT`.
-3. If you use YouTube cookies, add the same **Secret File** again: **Environment → Secret Files → Add Secret File**, filename `cookies.txt`, same contents. Secret Files belong to one service, so the new service needs its own copy.
-4. Deploy, then open `https://<new-app>.onrender.com/api/health` and check for `"js_runtime": "deno"`, `"ffmpeg_available": true` and, if cookies are used, `"cookies_configured": true`.
-5. Once the new service works, suspend or delete the old Python service.
-
-Alternatively, use **New → Blueprint**: Render reads `render.yaml` and creates a Docker service named `wavetube`.
-
-### Creating a new Docker Web Service
-
-Choose **New → Web Service**, connect the repository, select **Docker** as the runtime, keep the Dockerfile path `./Dockerfile`, set the health check path to `/api/health`, and deploy.
-
-### Checking the deploy
-
-The startup logs show:
-
-```
-JavaScript runtime for yt-dlp: deno
-YouTube cookies configured: True
-ffmpeg available: True (HLS fallback enabled)
-```
-
-If playback fails, the logs show what each player client returned, e.g. `client web returned no direct (https) audio formats (formats=3, direct=0, hls=0, sample ...)` and whether the HLS fallback was used (`HLS fallback ... -> ffmpeg MP3 pipe started`).
+- Server: every client attempt is logged, including what yt-dlp said, e.g. `resolve <id>: client tv failed (...) | yt-dlp said: ...`.
+- Browser: the page reports playback events to the server, which logs them as `browser server_stream_failed`, `browser browser_embed_started`, `browser browser_embed_error` (with YouTube's error code) and `browser browser_embed_setup_failed`.
+- `/api/diagnose/<video id>` returns the health data plus the result of resolving and fetching that song from the server.
 
 ### 3. YouTube cookies (only if YouTube blocks the server)
 

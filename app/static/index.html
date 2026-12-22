@@ -165,6 +165,15 @@
 
   <audio id="audio" preload="auto"></audio>
 
+  <!-- Browser playback fallback: used only when the server cannot get audio from YouTube -->
+  <div class="yt-fallback hidden" id="ytFallback" aria-live="polite">
+    <div class="yt-fallback-head">
+      <span>Playing through YouTube in your browser</span>
+      <button class="yt-fallback-close" id="ytFallbackClose" aria-label="Hide video" title="Hide video">&times;</button>
+    </div>
+    <div class="yt-fallback-frame"><div id="ytFallbackPlayer"></div></div>
+  </div>
+
   <!-- ======================= Modals & menus ======================= -->
   <div class="modal-backdrop hidden" id="modalBackdrop">
     <div class="modal" id="modal" role="dialog" aria-modal="true"></div>

@@ -7,3 +7,5 @@ pytest>=8.0
 # Ships the Deno binary (installed into the Python environment's bin/ folder), so Render's
 # default 'pip install -r requirements.txt' build installs Deno without changing the Build Command.
 deno>=2.3,<3
+# Generates YouTube proof-of-origin (PO) tokens via a Deno script (helps on cloud IPs).
+bgutil-ytdlp-pot-provider>=2.0.2,<3

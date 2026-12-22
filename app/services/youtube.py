@@ -67,14 +67,42 @@ def _thumbnail(video_id: str, thumbs: Any = None) -> str:
     return ""
 
 
+_capture = threading.local()
+
+
 class _QuietLogger:
+    """Swallow yt-dlp chatter, but remember warnings/errors for the current resolve attempt.
+
+    yt-dlp reports the real reason (bot check, LOGIN_REQUIRED, SABR-only, PO token missing,
+    invalid cookies) only through warnings when ignore_no_formats_error is set, so we keep them
+    and write them to the server log for each client.
+    """
+
+    def _keep(self, msg, level):
+        msgs = getattr(_capture, "msgs", None)
+        if msgs is not None and msg:
+            text = clean_error(str(msg)) if "clean_error" in globals() else str(msg)
+            text = " ".join(text.split())
+            if text and text not in msgs and len(msgs) < 12:
+                msgs.append(f"{level}{text}"[:400])
+
     def debug(self, msg):  # noqa: D401
+        if isinstance(msg, str) and msg.startswith("[debug] ") and ("PO Token Providers" in msg or "JS runtimes" in msg):
+            self._keep(msg[8:], "")
+
+    def info(self, msg):
         pass
 
-    info = warning = debug
+    def warning(self, msg):
+        self._keep(msg, "")
 
     def error(self, msg):
+        self._keep(msg, "")
         log.debug("yt-dlp: %s", msg)
+
+
+def captured_messages() -> list[str]:
+    return list(getattr(_capture, "msgs", None) or [])
 
 
 # ------------------------------------------------------------------ YouTube cookies
@@ -159,6 +187,79 @@ def _apply_cookies(opts: dict[str, Any]) -> bool:
         opts["cookiefile"] = path
         return True
     return False
+
+
+# ------------------------------------------------------------------ PO token provider (bgutil)
+# YouTube increasingly requires a proof-of-origin (PO) token for stream URLs, especially from
+# datacenter IPs. The bgutil-ytdlp-pot-provider plugin generates them with a Deno script.
+POT_VERSION = os.environ.get("WAVETUBE_POT_VERSION", "2.0.2")
+POT_ROOT = Path(os.environ.get("WAVETUBE_POT_DIR") or (Path(__file__).resolve().parents[2] / ".pot"))
+_pot_state: dict[str, Any] = {"ready": False, "detail": "not set up"}
+
+
+def pot_server_home() -> Path:
+    return POT_ROOT / f"bgutil-ytdlp-pot-provider-{POT_VERSION}" / "server"
+
+
+def _pot_plugin_installed() -> bool:
+    try:
+        import importlib.util
+        return importlib.util.find_spec("yt_dlp_plugins.extractor.getpot_bgutil_script") is not None
+    except Exception:
+        return False
+
+
+def setup_pot_provider() -> dict[str, Any]:
+    """Download the bgutil provider source and install its Deno dependencies (idempotent)."""
+    import io
+    import subprocess
+    import tarfile
+    import urllib.request
+
+    if os.environ.get("WAVETUBE_DISABLE_POT", "").strip() in ("1", "true", "yes"):
+        _pot_state.update(ready=False, detail="disabled by WAVETUBE_DISABLE_POT")
+        return dict(_pot_state)
+    if not _pot_plugin_installed():
+        _pot_state.update(ready=False, detail="bgutil-ytdlp-pot-provider plugin not installed")
+        return dict(_pot_state)
+    rt_name, rt_path = detect_js_runtime()
+    deno = rt_path if rt_name == "deno" else shutil.which("deno")
+    if not deno:
+        _pot_state.update(ready=False, detail="Deno not found (needed by the PO token script)")
+        return dict(_pot_state)
+    home = pot_server_home()
+    marker = home / ".wavetube-ready"
+    try:
+        if not (home / "src" / "generate_once.ts").is_file():
+            POT_ROOT.mkdir(parents=True, exist_ok=True)
+            url = f"https://github.com/Brainicism/bgutil-ytdlp-pot-provider/archive/refs/tags/{POT_VERSION}.tar.gz"
+            log.info("PO token provider: downloading %s", url)
+            with urllib.request.urlopen(url, timeout=60) as resp:
+                data = resp.read()
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+                try:
+                    tf.extractall(POT_ROOT, filter="data")
+                except TypeError:  # Python < 3.12
+                    tf.extractall(POT_ROOT)
+        if not marker.is_file() or not (home / "node_modules").is_dir():
+            log.info("PO token provider: installing Deno dependencies in %s", home)
+            proc = subprocess.run(
+                [deno, "install", "--allow-scripts=npm:canvas", "--frozen"],
+                cwd=str(home), capture_output=True, text=True, timeout=600,
+                env={**os.environ, "DENO_NO_PROMPT": "1"},
+            )
+            if proc.returncode != 0:
+                _pot_state.update(ready=False, detail=f"deno install failed: {(proc.stderr or proc.stdout)[-300:]}")
+                return dict(_pot_state)
+            marker.write_text("ok")
+        _pot_state.update(ready=True, detail=f"bgutil script provider {POT_VERSION} ready")
+    except Exception as exc:
+        _pot_state.update(ready=False, detail=f"setup failed: {type(exc).__name__}: {exc}"[:300])
+    return dict(_pot_state)
+
+
+def pot_status() -> dict[str, Any]:
+    return dict(_pot_state)
 
 
 # ------------------------------------------------------------------ JavaScript runtime
@@ -317,10 +418,15 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 # Player clients tried in order when extraction fails (e.g. "The page needs to be reloaded").
 # None = yt-dlp's default selection (visionos when no JS runtime such as Deno is installed).
-CLIENT_CHAIN: tuple[Optional[str], ...] = (None, "android_vr", "tv_samsung", "ios", "web_safari", "tv")
+CLIENT_CHAIN: tuple[Optional[str], ...] = (None, "android_vr", "tv_samsung", "ios", "web_safari", "tv",
+                                          "visionos", "ios_producer", "web_embedded", "web_music", "tv_simply", "mweb")
 # With cookies, yt-dlp's default selection is the logged-in clients (tv_downgraded, web). Try the
 # explicit "web" client too, right after default, as an extra authenticated fallback.
-COOKIE_CLIENT_CHAIN: tuple[Optional[str], ...] = (None, "web", "tv_samsung", "web_safari", "tv")
+COOKIE_CLIENT_CHAIN: tuple[Optional[str], ...] = (None, "web", "tv_samsung", "web_safari", "tv",
+                                                 "tv_downgraded", "web_embedded", "mweb", "web_music")
+# Tried WITHOUT cookies after every cookie client failed (these clients don't accept cookies).
+NO_COOKIE_FALLBACK_CHAIN: tuple[Optional[str], ...] = ("visionos", None, "ios_producer", "android_vr",
+                                                      "tv_simply", "web_music", "ios")
 # yt-dlp skips clients that don't support cookies when logged in; don't waste attempts on them.
 COOKIE_UNSUPPORTED_CLIENTS = {"android_vr", "ios", "android"}
 _preferred_client: Optional[str] = None  # remembered across tracks for speed
@@ -566,6 +672,9 @@ def _extract_sync(video_id: str, client: Optional[str], use_cookies: bool = True
     _apply_js_runtime(opts)
     if client:
         opts["extractor_args"] = {"youtube": {"player_client": [client]}}
+    if _pot_state.get("ready"):
+        opts.setdefault("extractor_args", {})["youtubepot-bgutilscript"] = {"server_home": [str(pot_server_home())]}
+    _capture.msgs = []
     with yt_dlp.YoutubeDL(opts) as ydl:
         # No format selection string: we inspect every returned format ourselves.
         info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
@@ -614,6 +723,7 @@ def _resolve_sync(video_id: str, skip_clients: Optional[set[str]] = None) -> Str
 
     attempts: list[tuple[Optional[str], bool]] = [(c, True) for c in order]
     idx = 0
+    no_cookie_added = False
     while idx < len(attempts):
         client, use_cookies = attempts[idx]
         idx += 1
@@ -624,7 +734,9 @@ def _resolve_sync(video_id: str, skip_clients: Optional[set[str]] = None) -> Str
         except Exception as exc:
             msg = clean_error(exc)
             errors.append(f"{name}: {msg}")
-            log.info("resolve %s: client %s failed (%s)", video_id, name, msg)
+            notes = [n for n in captured_messages() if n not in msg]
+            log.info("resolve %s: client %s failed (%s)%s", video_id, name, msg,
+                     (" | yt-dlp said: " + " || ".join(notes)) if notes else "")
             info = None
         if info is not None:
             candidates = pick_candidates(info, name)
@@ -650,21 +762,21 @@ def _resolve_sync(video_id: str, skip_clients: Optional[set[str]] = None) -> Str
                     client=name,
                 )
             errors.append(f"{name}: no direct audio stream")
+            notes = captured_messages()
             log.info(
-                "resolve %s: client %s returned no direct (https) audio formats (%s; usable HLS audio=%d)",
+                "resolve %s: client %s returned no direct (https) audio formats (%s; usable HLS audio=%d)%s",
                 video_id, name, format_summary(info), len(hls),
+                (" | yt-dlp said: " + " || ".join(notes)) if notes else "",
             )
 
-        # After the last cookie client, if nothing usable was found, try android_vr without cookies.
-        if (
-            idx == len(order)
-            and cookies_configured()
-            and not hls_pool
-            and not any(c == "android_vr" and not ck for c, ck in attempts)
-            and not (skip_clients and "android_vr (no cookies)" in skip_clients)
-        ):
-            log.info("resolve %s: cookie clients gave no usable formats; trying android_vr without cookies", video_id)
-            attempts.append(("android_vr", False))
+        # After the last cookie client, if nothing usable was found, retry clients WITHOUT cookies.
+        if idx == len(order) and cookies_configured() and not hls_pool and not no_cookie_added:
+            no_cookie_added = True
+            extra = [(c, False) for c in NO_COOKIE_FALLBACK_CHAIN
+                     if not (skip_clients and f"{c or 'default'} (no cookies)" in skip_clients)]
+            log.info("resolve %s: cookie clients gave no usable formats; retrying without cookies: %s",
+                     video_id, ", ".join(c or "default" for c, _ in extra))
+            attempts.extend(extra)
 
     if hls_pool:
         duration = hls_meta.get("duration")

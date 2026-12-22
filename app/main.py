@@ -55,6 +55,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         log.info("ffmpeg available: True (HLS fallback enabled)")
     else:
         log.info("ffmpeg available: False (direct https streaming only; HLS fallback disabled)")
+    # PO token provider setup downloads ~a few MB and runs `deno install`; do it in the background so
+    # the web server starts (and passes Render's port check) immediately.
+    async def _pot_setup() -> None:
+        try:
+            pot = await asyncio.to_thread(youtube.setup_pot_provider)
+            log.info("PO token provider: %s (%s)", "ready" if pot.get("ready") else "unavailable", pot.get("detail"))
+        except Exception as exc:  # never block startup on the optional provider
+            log.warning("PO token provider setup error: %s", exc)
+
+    app.state.pot_task = asyncio.create_task(_pot_setup())
     try:
         yield
     finally:
@@ -86,10 +96,58 @@ async def health():
     return {"status": "ok", "app": "WaveTube", "yt_dlp_version": yt_dlp.version.__version__,
             "cookies_configured": youtube.cookies_configured(),
             "js_runtime": youtube.js_runtime_name(),
-            "ffmpeg_available": bool(youtube.detect_ffmpeg()), **youtube.cache_stats()}
+            "ffmpeg_available": bool(youtube.detect_ffmpeg()), "pot_provider": bool(youtube.pot_status().get("ready")),
+            "pot_provider_detail": youtube.pot_status().get("detail"), **youtube.cache_stats()}
 
 
 # --------------------------------------------------------------------------- search
+@app.get("/api/diagnose/{video_id}")
+async def diagnose(video_id: str):
+    """Try every playback route for one video and report what happened (for debugging on Render).
+
+    Open /api/diagnose/<video id> in the browser and paste the result. Details are also written to the logs.
+    """
+    _validate_video_id(video_id)
+    report: dict = {"video_id": video_id, "health": await health()}
+    t0 = time.monotonic()
+    try:
+        info = await youtube.resolve_stream(video_id, force_refresh=True)
+        report["server_resolve"] = {
+            "ok": bool(info.candidates or info.hls_candidates),
+            "client": info.client,
+            "direct_candidates": [c.label for c in info.candidates],
+            "hls_candidates": [c.label for c in info.hls_candidates],
+        }
+        if info.candidates:
+            upstream, cand, _via, errs = await _try_candidates(app.state.http, info, "bytes=0-1023", video_id)
+            if upstream is not None:
+                report["server_fetch"] = {"ok": True, "status": upstream.status_code, "candidate": cand.label,
+                                          "content_type": upstream.headers.get("content-type")}
+                await upstream.aclose()
+            else:
+                report["server_fetch"] = {"ok": False, "errors": errs[-6:]}
+    except Exception as exc:
+        report["server_resolve"] = {"ok": False, "error": str(exc)[:500]}
+    report["seconds"] = round(time.monotonic() - t0, 1)
+    report["browser_fallback"] = "If server_resolve is not ok, the web page plays the song with YouTube's embedded player."
+    log.info("diagnose %s: %s", video_id, report.get("server_resolve"))
+    return report
+
+
+@app.post("/api/client-log")
+async def client_log(request: Request):
+    """Receive playback events from the browser so they show up in the Render logs."""
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        data = {"message": str(data)}
+    safe = {k: str(v)[:300] for k, v in list(data.items())[:12]}
+    log.info("browser %s: %s", safe.get("event", "event"), safe)
+    return {"ok": True}
+
+
 @app.get("/api/search", response_model=schemas.SearchResponse)
 async def search(
     q: str = Query("", max_length=200, description="Song name or keywords"),
